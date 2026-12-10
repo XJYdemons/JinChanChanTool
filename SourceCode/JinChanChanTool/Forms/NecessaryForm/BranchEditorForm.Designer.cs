@@ -8,7 +8,6 @@ partial class BranchEditorForm
     private Panel panel_客户区;
     private Panel panel_标题栏;
     private Label label_标题;
-    private Button button_最小化;
     private Button button_关闭;
     private Label label_名称;
     private TextBox textBox_名称;
@@ -32,7 +31,6 @@ partial class BranchEditorForm
         panel_客户区 = new Panel();
         panel_标题栏 = new Panel();
         label_标题 = new Label();
-        button_最小化 = new Button();
         button_关闭 = new Button();
         label_名称 = new Label();
         textBox_名称 = new TextBox();
@@ -63,7 +61,6 @@ partial class BranchEditorForm
         // panel_标题栏
         panel_标题栏.BackColor = Color.White;
         panel_标题栏.Controls.Add(label_标题);
-        panel_标题栏.Controls.Add(button_最小化);
         panel_标题栏.Controls.Add(button_关闭);
         panel_标题栏.Location = new Point(0, 0);
         panel_标题栏.Size = new Size(373, 25);
@@ -74,15 +71,6 @@ partial class BranchEditorForm
         label_标题.Size = new Size(80, 23);
         label_标题.Text = "新建分支";
         label_标题.TextAlign = ContentAlignment.MiddleLeft;
-        // button_最小化
-        button_最小化.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-        button_最小化.FlatAppearance.BorderSize = 0;
-        button_最小化.FlatStyle = FlatStyle.Flat;
-        button_最小化.Location = new Point(326, 1);
-        button_最小化.Size = new Size(23, 23);
-        button_最小化.Text = "—";
-        button_最小化.UseVisualStyleBackColor = true;
-        button_最小化.Click += button_最小化_Click;
         // button_关闭
         button_关闭.Anchor = AnchorStyles.Top | AnchorStyles.Right;
         button_关闭.FlatAppearance.BorderSize = 0;

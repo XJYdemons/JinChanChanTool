@@ -5,24 +5,42 @@ using JinChanChanTool.Services.RecommendedEquipment.Interface;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
+using System.Threading;
+using JinChanChanTool.Services.Localization;
 
 namespace JinChanChanTool.Services.RecommendedEquipment
 {
     /// <summary>
-    /// 接入全局 HttpProvider 以共享连接池，并优化了高并发下的异常处理。
+    /// 英雄推荐装备爬取服务。
+    /// 网络请求统一走 <see cref="ResilientHttpClient"/>（单次超时 + 分类重试），全部直连官方域名。
+    /// 单个英雄抓取失败时会继承上一次的推荐装备，避免因为一次网络抖动就让某个英雄的推荐凭空消失。
     /// </summary>
     public class CrawlingService
     {
-        // 删除了本地 static readonly HttpClient 实例，改用 HttpProvider.Client
+        /// <summary>英雄出装抓取的并发数。实测直连 5 并发足够，10 并发会提高失败率。</summary>
+        private const int HeroFetchConcurrency = 5;
+
+        /// <summary>英雄单局数未知时的兜底值，用于评级归一化。</summary>
+        private const long DefaultHeroTotalGames = 100000;
 
         private readonly DynamicGameDataService _gameDataService;
 
         /// <summary>
+        /// 上一次成功保存的推荐装备（英雄名 -> 装备列表），用于抓取失败时继承。
+        /// </summary>
+        private readonly IReadOnlyDictionary<string, List<string>>? _previousEquipments;
+
+        /// <summary>
         /// 构造函数，通过依赖注入获取动态数据服务。
         /// </summary>
-        public CrawlingService(DynamicGameDataService gameDataService)
+        /// <param name="gameDataService">动态数据服务（需已初始化）</param>
+        /// <param name="previousEquipments">上一次的推荐装备数据，用于失败时继承，可为 null</param>
+        public CrawlingService(
+            DynamicGameDataService gameDataService,
+            IReadOnlyDictionary<string, List<string>>? previousEquipments = null)
         {
             _gameDataService = gameDataService;
+            _previousEquipments = previousEquipments;
         }
 
         /// <summary>
@@ -36,17 +54,16 @@ namespace JinChanChanTool.Services.RecommendedEquipment
 
             if (heroKeys == null || heroKeys.Count == 0)
             {
-                LogAndReportError("英雄列表为空，请确保数据服务已初始化。", progress);
+                LogAndReportError("CrawlingService.Error.HeroListEmpty", progress);
                 return new List<DataClass.RecommendedEquipment>();
             }
 
             Debug.WriteLine($"CrawlingService: 开始为 {heroKeys.Count} 位英雄并行请求数据...");
             LogTool.Log($"CrawlingService: 开始为 {heroKeys.Count} 位英雄并行请求数据...");
-            OutputForm.Instance.WriteLineOutputMessage($"CrawlingService: 开始并行请求 {heroKeys.Count} 位英雄的出装详情...");
+            OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("EquipmentCrawl.Msg.Start", heroKeys.Count));
 
             var finalHeroEquipments = new ConcurrentBag<DataClass.RecommendedEquipment>();
-            const int MAX_CONCURRENT_TASKS = 10; // 保持限制并发数量
-            var semaphore = new SemaphoreSlim(MAX_CONCURRENT_TASKS);
+            var semaphore = new SemaphoreSlim(HeroFetchConcurrency);
             var tasks = new List<Task>();
             var processedCount = 0;
             int totalHeroes = heroKeys.Count;
@@ -83,6 +100,7 @@ namespace JinChanChanTool.Services.RecommendedEquipment
             }
 
             await Task.WhenAll(tasks);
+            semaphore.Dispose();
 
             progress?.Report(Tuple.Create(100, "所有英雄装备数据处理完毕！"));
             return finalHeroEquipments.ToList();
@@ -93,95 +111,103 @@ namespace JinChanChanTool.Services.RecommendedEquipment
         /// </summary>
         private async Task<DataClass.RecommendedEquipment?> FetchAndProcessHeroDataAsync(string heroKey, Dictionary<string, string> itemTranslations)
         {
-            //string apiUrl = $"https://api-hc.metatft.com/tft-stat-api/unit_detail?queue=1100&patch=current&days=3&rank=CHALLENGER,DIAMOND,GRANDMASTER,MASTER&permit_filter_adjustment=true&unit={heroKey}";
-            string apiUrl = $"https://api.xiaoyumetatft.xyz/tft-stat-api/unit_detail?queue=1100&patch=current&days=3&rank=CHALLENGER,DIAMOND,GRANDMASTER,MASTER&permit_filter_adjustment=true&unit={heroKey}";
-            const int MaxRetries = 2; // 总计最多尝试 3 次
-            int retryCount = 0;
-
-            while (true)
+            string rawName = _gameDataService.GetHeroTranslation(heroKey);
+            if (rawName == heroKey)
             {
-                try
-                {
-                    // 使用全局 HttpProvider.Client 发起请求
-                    using (var response = await HttpProvider.Client.GetAsync(apiUrl, HttpCompletionOption.ResponseContentRead))
-                    {
-                        // 检查状态码
-                        if (!response.IsSuccessStatusCode) return null;
-
-                        // 先读取为字节数组再转字符串，确保数据流被完整排空，减少 IOException 概率
-                        byte[] contentBytes = await response.Content.ReadAsByteArrayAsync();
-                        string jsonResponse = System.Text.Encoding.UTF8.GetString(contentBytes);
-
-                        var unitDetail = JsonSerializer.Deserialize<UnitDetailResponse>(jsonResponse);
-                        if (unitDetail?.Builds == null || unitDetail.Builds.Count == 0) return null;
-
-                        // 计算英雄数据的逻辑（虽然 ExtractBestBuild 里已经不再强依赖这两个参数，但保留着也没问题，以防万一后续用得到）
-                        long heroTotalGames = 0;
-                        double unitWeightedSum = 0;
-
-                        // 注意：当 days=3 时，Dates 数组会有多天数据。
-                        // 但这里主要用 Builds 列表（API已经聚合好了3天的 Build 数据），
-                        // 所以 Dates 这里的平均值计算即使只取 Dates[0]（最近一天）作为参考也无伤大雅，
-                        // 因为核心算法 ExtractBestBuild 已经进化为自适应比较了。
-                        if (unitDetail.Dates != null && unitDetail.Dates.Any())
-                        {
-                            var p = unitDetail.Dates[0].Places;
-                            for (int i = 0; i < p.Count; i++)
-                            {
-                                heroTotalGames += p[i];
-                                unitWeightedSum += p[i] * (i + 1);
-                            }
-                        }
-
-                        if (heroTotalGames <= 0) heroTotalGames = 100000;
-                        double unitGlobalAvgRank = unitWeightedSum > 0 ? unitWeightedSum / (double)heroTotalGames : 4.0;
-
-                        // 调用公差带算法
-                        Build? bestBuild = ExtractBestBuild(unitDetail.Builds, heroTotalGames, unitGlobalAvgRank);
-                        if (bestBuild == null) return null;
-
-                        var equipmentKeys = bestBuild.BuildNames.Split('|');
-                        var equipmentNames = equipmentKeys
-                            .Select(key => itemTranslations.GetValueOrDefault(key, $"【翻译失败:{key}】"))
-                            .ToList();
-
-                        string rawName = _gameDataService.GetHeroTranslation(heroKey);
-                        if (rawName == heroKey)
-                        {
-                            Debug.WriteLine($"跳过未翻译英雄的装备数据: {heroKey}");
-                            return null;
-                        }
-
-                        string cleanName = rawName.Replace("·", "").Trim();
-
-                        return new DataClass.RecommendedEquipment
-                        {
-                            HeroName = cleanName, 
-                            Equipments = equipmentNames
-                        };
-                    }
-                }
-                catch (Exception ex) when (ex is HttpRequestException || ex is IOException || ex is TaskCanceledException)
-                {
-                    // 如果达到最大重试次数，则记录并退出
-                    if (retryCount >= MaxRetries)
-                    {
-                        Debug.WriteLine($"[网络错误] 英雄 {heroKey} 在重试 {MaxRetries} 次后仍然失败: {ex.Message}");
-                        return null;
-                    }
-
-                    retryCount++;
-                    int delay = retryCount * 2000;
-                    Debug.WriteLine($"[重试提示] 英雄 {heroKey} 请求失败 (SSL/IO抖动)，正在进行第 {retryCount} 次重试...");
-                    await Task.Delay(delay);
-                }
-                catch (Exception ex)
-                {
-                    // 严重的逻辑异常（如解析失败）不进行重试
-                    Debug.WriteLine($"[逻辑异常] 英雄 {heroKey}: {ex.Message}");
-                    return null;
-                }
+                Debug.WriteLine($"跳过未翻译英雄的装备数据: {heroKey}");
+                return null;
             }
+
+            string cleanName = rawName.Replace("·", "").Trim();
+
+            NetworkTextResult result = await ResilientHttpClient.GetSmallTextAsync(
+                MetaTftEndpoints.GetUnitDetailUrl(heroKey),
+                NetworkRequestPolicy.SmallStatistics,
+                cacheKey: null,
+                CancellationToken.None).ConfigureAwait(false);
+
+            if (!result.IsSuccess)
+            {
+                Debug.WriteLine($"[装备抓取] 英雄 {cleanName} 获取失败：{result.GetUserFacingMessage()}");
+                return BuildFallbackEquipment(cleanName);
+            }
+
+            try
+            {
+                var unitDetail = JsonSerializer.Deserialize<UnitDetailResponse>(result.Content!);
+                if (unitDetail?.Builds == null || unitDetail.Builds.Count == 0)
+                {
+                    return BuildFallbackEquipment(cleanName);
+                }
+
+                // 计算英雄数据的逻辑（虽然 ExtractBestBuild 里已经不再强依赖这两个参数，但保留着也没问题，以防万一后续用得到）
+                long heroTotalGames = 0;
+                double unitWeightedSum = 0;
+
+                // 注意：当 days=3 时，Dates 数组会有多天数据。
+                // 但这里主要用 Builds 列表（API已经聚合好了3天的 Build 数据），
+                // 所以 Dates 这里的平均值计算即使只取 Dates[0]（最近一天）作为参考也无伤大雅，
+                // 因为核心算法 ExtractBestBuild 已经进化为自适应比较了。
+                if (unitDetail.Dates != null && unitDetail.Dates.Any())
+                {
+                    var p = unitDetail.Dates[0].Places;
+                    for (int i = 0; i < p.Count; i++)
+                    {
+                        heroTotalGames += p[i];
+                        unitWeightedSum += p[i] * (i + 1);
+                    }
+                }
+
+                if (heroTotalGames <= 0) heroTotalGames = DefaultHeroTotalGames;
+                double unitGlobalAvgRank = unitWeightedSum > 0 ? unitWeightedSum / (double)heroTotalGames : 4.0;
+
+                // 调用公差带算法
+                Build? bestBuild = ExtractBestBuild(unitDetail.Builds, heroTotalGames, unitGlobalAvgRank);
+                if (bestBuild == null)
+                {
+                    return BuildFallbackEquipment(cleanName);
+                }
+
+                var equipmentKeys = bestBuild.BuildNames.Split('|');
+                var equipmentNames = equipmentKeys
+                    .Select(key => itemTranslations.GetValueOrDefault(key, $"【翻译失败:{key}】"))
+                    .ToList();
+
+                return new DataClass.RecommendedEquipment
+                {
+                    HeroName = cleanName,
+                    Equipments = equipmentNames
+                };
+            }
+            catch (JsonException ex)
+            {
+                // 内容结构异常不重试，直接继承上一次的数据
+                Debug.WriteLine($"[装备抓取] 英雄 {cleanName} 响应解析失败：{ex.Message}");
+                LogTool.Log($"[CrawlingService] 英雄 {cleanName} 响应解析失败：{ex.Message}");
+                return BuildFallbackEquipment(cleanName);
+            }
+        }
+
+        /// <summary>
+        /// 抓取失败时继承上一次成功保存的推荐装备；没有历史数据时返回 null（该英雄本次不写入）。
+        /// </summary>
+        /// <param name="heroName">英雄中文名（已去掉间隔号）</param>
+        private DataClass.RecommendedEquipment? BuildFallbackEquipment(string heroName)
+        {
+            if (_previousEquipments != null &&
+                _previousEquipments.TryGetValue(heroName, out List<string>? previousList) &&
+                previousList != null &&
+                previousList.Count > 0)
+            {
+                Debug.WriteLine($"[装备抓取] 英雄 {heroName} 使用上一次的推荐装备。");
+                return new DataClass.RecommendedEquipment
+                {
+                    HeroName = heroName,
+                    Equipments = previousList.ToList()
+                };
+            }
+
+            return null;
         }
 
         private Build? ExtractBestBuild(List<Build> builds, long heroTotalGames, double unitAvg)
@@ -314,12 +340,14 @@ namespace JinChanChanTool.Services.RecommendedEquipment
             }
         }
 
-        private void LogAndReportError(string message, IProgress<Tuple<int, string>> progress)
+        private void LogAndReportError(string messageKey, IProgress<Tuple<int, string>> progress)
         {
+            // 文案统一走本地化：messageKey 是翻译键，日志与输出面板都取解析后的文本
+            string message = LocalizationProvider.Get(messageKey);
             Debug.WriteLine($"CrawlingService: {message}");
             LogTool.Log($"CrawlingService: {message}");
-            OutputForm.Instance.WriteLineOutputMessage($"错误：{message}");
-            progress?.Report(Tuple.Create(100, $"错误：{message}"));
+            OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("EquipmentCrawl.Msg.Error", message));
+            progress?.Report(Tuple.Create(100, LocalizationProvider.Get("EquipmentCrawl.Msg.Error", message)));
         }
     }
 }

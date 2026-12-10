@@ -6,12 +6,15 @@ using JinChanChanTool.Services.RecommendedEquipment;
 using JinChanChanTool.Services.RecommendedEquipment.Interface;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using JinChanChanTool.Services.Localization;
 
 namespace JinChanChanTool.Services.DataServices
 {
     /// <summary>
     /// 自动更新服务实现类
-    /// 负责在应用启动时检查并后台更新推荐装备和阵容数据
+    /// 负责在应用启动时检查并后台更新推荐装备和阵容数据。
+    /// 所有网络请求已改为直连官方域名并带分类重试、分段下载与本地缓存；
+    /// 写盘前会经过数据质量闸门，残缺数据不会覆盖已有数据。
     /// </summary>
     public class AutoUpdateService : IAutoUpdateService
     {
@@ -46,17 +49,18 @@ namespace JinChanChanTool.Services.DataServices
         {
             string selectedSeason = _automaticSettingsService.CurrentConfig.SelectedSeason;
             string mainSeason = _automaticSettingsService.CurrentConfig.MainSeason;
-            bool isMainSeason = string.Equals(
-                selectedSeason,
-                mainSeason,
-                StringComparison.OrdinalIgnoreCase);
-            if (!isMainSeason)
+
+            // 主赛季按“赛季组”判定：S19_云顶 与 S19_金铲铲 都属于主赛季 S19，
+            // 两者都能联网更新，但各自只写自己目录下的数据。
+            if (!SeasonIdentity.IsMainSeason(selectedSeason, mainSeason))
             {
-                OutputForm.Instance.WriteLineOutputMessage(
-                    $"当前选择的是非主赛季“{selectedSeason}”，仅使用本地推荐数据；阵容码字典按需加载。");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("RecommendUpdate.Msg.NonMainSeason", selectedSeason));
                 _ = EnsureLineUpCodeDictionaryAsync(selectedSeason);
                 return;
             }
+
+            // 联网更新的目标目录始终是“当前选中的赛季目录”，而不是主赛季组名。
+            string targetSeason = selectedSeason;
 
             // 检查是否需要更新装备数据
             bool needsEquipmentUpdate = _manualSettingsService.CurrentConfig.IsAutomaticUpdateEquipment &&
@@ -66,11 +70,11 @@ namespace JinChanChanTool.Services.DataServices
             bool needsLineupUpdate = _manualSettingsService.CurrentConfig.IsAutomaticUpdateLineup &&
                                      _recommendedLineUpService.NeedsUpdate(_manualSettingsService.CurrentConfig.UpdateLineupInterval);
 
-            bool needsLineUpCodeDictionaryUpdate = _lineUpCodeDictionaryService.NeedsUpdate(mainSeason);
+            bool needsLineUpCodeDictionaryUpdate = _lineUpCodeDictionaryService.NeedsUpdate(targetSeason);
             // 如果都不需要更新，直接返回
             if (!needsEquipmentUpdate && !needsLineupUpdate && !needsLineUpCodeDictionaryUpdate)
             {
-                OutputForm.Instance.WriteLineOutputMessage("数据检查完成，均为最新版本。");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("RecommendUpdate.Msg.AllUpToDate"));
                 return;
             }
 
@@ -81,32 +85,40 @@ namespace JinChanChanTool.Services.DataServices
                 {
                     if (needsLineUpCodeDictionaryUpdate)
                     {
-                        await EnsureLineUpCodeDictionaryAsync(mainSeason);
+                        await EnsureLineUpCodeDictionaryAsync(targetSeason);
                     }
 
-                    if (needsEquipmentUpdate)
+                    if (needsEquipmentUpdate || needsLineupUpdate)
                     {
-                        await UpdateEquipmentDataAsync(mainSeason);
-                    }
+                        // 装备与阵容共用同一个动态数据服务实例：初始化成功后只做一次，
+                        // 避免重复下载全量翻译数据并减少一次超时机会。
+                        DynamicGameDataService dynamicGameDataService = new DynamicGameDataService();
 
-                    if (needsLineupUpdate)
-                    {
-                        await UpdateLineupDataAsync(mainSeason);
+                        if (needsEquipmentUpdate)
+                        {
+                            await UpdateEquipmentDataAsync(targetSeason, dynamicGameDataService);
+                        }
+
+                        if (needsLineupUpdate)
+                        {
+                            await UpdateLineupDataAsync(targetSeason, dynamicGameDataService);
+                        }
                     }
                 }
                 catch (Exception ex)
                 {
                     // 静默失败，仅记录日志
-                    OutputForm.Instance.WriteLineOutputMessage($"后台更新失败: {ex.Message}");
+                    OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("RecommendUpdate.Msg.BackgroundFailed", ex.Message));
+                    LogTool.Log($"[AutoUpdateService] 后台更新失败：{ex.Message}");
                 }
             });
 
             // 立即返回，不阻塞启动流程
-            OutputForm.Instance.WriteLineOutputMessage("正在后台更新推荐数据...");
+            OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("RecommendUpdate.Msg.BackgroundStarted", targetSeason));
         }
 
         /// <summary>
-        /// 确保指定赛季的阵容码字典存在，沿用动态游戏数据服务的网络请求链路。
+        /// 确保指定赛季的阵容码字典存在，沿用动态游戏数据服务的网络请求链路与缓存。
         /// </summary>
         public Task<bool> EnsureLineUpCodeDictionaryAsync(string season)
         {
@@ -131,7 +143,7 @@ namespace JinChanChanTool.Services.DataServices
         {
             try
             {
-                OutputForm.Instance.WriteLineOutputMessage($"开始更新阵容码字典：{targetSeason}...");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("RecommendUpdate.Msg.LineUpCodeStart", targetSeason));
 
                 DynamicGameDataService dynamicGameDataService = new DynamicGameDataService();
                 IReadOnlyDictionary<string, string> codeToName =
@@ -140,19 +152,19 @@ namespace JinChanChanTool.Services.DataServices
                 bool updated = _lineUpCodeDictionaryService.UpdateDataFromCrawling(targetSeason, codeToName);
                 if (updated)
                 {
-                    OutputForm.Instance.WriteLineOutputMessage(
-                        $"阵容码字典更新成功：{targetSeason}，共 {_lineUpCodeDictionaryService.CodeToName.Count} 个英雄。");
+                    OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("RecommendUpdate.Msg.LineUpCodeSucceeded", targetSeason, _lineUpCodeDictionaryService.CodeToName.Count));
                 }
                 else
                 {
-                    OutputForm.Instance.WriteLineOutputMessage($"阵容码字典更新失败：{targetSeason} 没有有效的英雄编码。");
+                    OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("RecommendUpdate.Msg.LineUpCodeEmpty", targetSeason));
                 }
 
                 return updated;
             }
             catch (Exception ex)
             {
-                OutputForm.Instance.WriteLineOutputMessage($"阵容码字典更新失败：{targetSeason}，{ex.Message}");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("RecommendUpdate.Msg.LineUpCodeFailed", targetSeason, ex.Message));
+                LogTool.Log($"[AutoUpdateService] 阵容码字典更新失败：{targetSeason}，{ex.Message}");
                 return false;
             }
         }
@@ -160,64 +172,75 @@ namespace JinChanChanTool.Services.DataServices
         /// <summary>
         /// 更新装备数据
         /// </summary>
-        private async Task UpdateEquipmentDataAsync(string targetSeason)
+        /// <param name="targetSeason">目标赛季目录名</param>
+        /// <param name="dynamicGameDataService">与其他更新步骤共用的动态数据服务</param>
+        private async Task UpdateEquipmentDataAsync(string targetSeason, DynamicGameDataService dynamicGameDataService)
         {
             try
             {
-                OutputForm.Instance.WriteLineOutputMessage("开始更新推荐装备数据...");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("RecommendUpdate.Msg.EquipmentStart"));
 
-                // 创建动态数据服务和爬虫服务
-                DynamicGameDataService dynamicGameDataService = new DynamicGameDataService();
+                // 动态数据服务在多次更新间共用，InitializeAsync 内部已初始化时直接返回
                 await dynamicGameDataService.InitializeAsync();
 
-                CrawlingService crawlingService = new CrawlingService(dynamicGameDataService);
+                // 目标赛季恒等于当前选中赛季（见 CheckAndUpdateAsync），
+                // 因此内存中的数据就是“上一次的推荐装备”，可用于抓取失败时继承。
+                IReadOnlyDictionary<string, List<string>> previousEquipments = _heroEquipmentDataService.HeroEquipments
+                    .Where(item => !string.IsNullOrWhiteSpace(item.HeroName) && item.Equipments != null)
+                    .GroupBy(item => item.HeroName)
+                    .ToDictionary(group => group.Key, group => group.First().Equipments);
+
+                CrawlingService crawlingService = new CrawlingService(dynamicGameDataService, previousEquipments);
 
                 // 创建进度报告器
                 Progress<Tuple<int, string>> progress = new Progress<Tuple<int, string>>(tuple =>
                 {
-                    OutputForm.Instance.WriteLineOutputMessage($"[装备更新] {tuple.Item2} ({tuple.Item1}%)");
+                    OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("RecommendUpdate.Msg.EquipmentProgress", tuple.Item2, tuple.Item1));
                 });
 
                 // 执行爬取
                 List<DataClass.RecommendedEquipment> crawledData = await crawlingService.GetEquipmentsAsync(progress);
 
-                if (crawledData != null && crawledData.Count > 0)
+                int existingCount = _heroEquipmentDataService.HeroEquipments.Count;
+                if (!UpdateDataValidator.IsEquipmentUpdateAcceptable(crawledData, existingCount, out string reason))
                 {
-                    _heroEquipmentDataService.UpdateDataFromCrawling(crawledData, targetSeason);
-
-                    // 重新加载数据使其立即生效
-                    if (string.Equals(
-                            _automaticSettingsService.CurrentConfig.SelectedSeason,
-                            targetSeason,
-                            StringComparison.OrdinalIgnoreCase))
-                    {
-                        _heroEquipmentDataService.ReLoad();
-                    }
-
-                    OutputForm.Instance.WriteLineOutputMessage($"推荐装备数据更新成功，共 {crawledData.Count} 位英雄。");
+                    OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("RecommendUpdate.Msg.EquipmentRejected", reason));
+                    LogTool.Log($"[AutoUpdateService] 装备数据未通过质量闸门：{reason}（旧数据 {existingCount} 条）");
+                    return;
                 }
-                else
+
+                _heroEquipmentDataService.UpdateDataFromCrawling(crawledData, targetSeason);
+
+                // 重新加载数据使其立即生效
+                if (string.Equals(
+                        _automaticSettingsService.CurrentConfig.SelectedSeason,
+                        targetSeason,
+                        StringComparison.OrdinalIgnoreCase))
                 {
-                    OutputForm.Instance.WriteLineOutputMessage("装备数据更新失败。");
+                    _heroEquipmentDataService.ReLoad();
                 }
+
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("RecommendUpdate.Msg.EquipmentSucceeded", crawledData.Count));
             }
             catch (Exception ex)
             {
-                OutputForm.Instance.WriteLineOutputMessage($"装备数据更新失败: {ex.Message}");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("RecommendUpdate.Msg.EquipmentFailed", ex.Message));
+                LogTool.Log($"[AutoUpdateService] 装备数据更新失败：{ex.Message}");
             }
         }
 
         /// <summary>
         /// 更新阵容数据
         /// </summary>
-        private async Task UpdateLineupDataAsync(string targetSeason)
+        /// <param name="targetSeason">目标赛季目录名</param>
+        /// <param name="dynamicGameDataService">与其他更新步骤共用的动态数据服务</param>
+        private async Task UpdateLineupDataAsync(string targetSeason, DynamicGameDataService dynamicGameDataService)
         {
             try
             {
-                OutputForm.Instance.WriteLineOutputMessage("开始更新推荐阵容数据...");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("RecommendUpdate.Msg.LineupStart"));
 
-                // 创建动态数据服务和爬虫服务
-                DynamicGameDataService dynamicGameDataService = new DynamicGameDataService();
+                // 动态数据服务在多次更新间共用，InitializeAsync 内部已初始化时直接返回
                 await dynamicGameDataService.InitializeAsync();
 
                 LineupCrawlingService lineupCrawlingService = new LineupCrawlingService(dynamicGameDataService, targetSeason);
@@ -225,35 +248,42 @@ namespace JinChanChanTool.Services.DataServices
                 // 创建进度报告器
                 Progress<Tuple<int, string>> progress = new Progress<Tuple<int, string>>(tuple =>
                 {
-                    OutputForm.Instance.WriteLineOutputMessage($"[阵容更新] {tuple.Item2} ({tuple.Item1}%)");
+                    OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("RecommendUpdate.Msg.LineupProgress", tuple.Item2, tuple.Item1));
                 });
 
                 // 执行爬取
                 List<RecommendedLineUp> crawledLineups = await lineupCrawlingService.GetRecommendedLineUpsAsync(progress);
 
-                if (crawledLineups != null && crawledLineups.Count > 0)
+                if (lineupCrawlingService.DetailFailureCount > 0)
                 {
-                    int addedCount = _recommendedLineUpService.UpdateDataFromCrawling(crawledLineups, targetSeason);
-
-                    // 重新加载数据使其立即生效
-                    if (string.Equals(
-                            _automaticSettingsService.CurrentConfig.SelectedSeason,
-                            targetSeason,
-                            StringComparison.OrdinalIgnoreCase))
-                    {
-                        _recommendedLineUpService.ReLoad();
-                    }
-
-                    OutputForm.Instance.WriteLineOutputMessage($"推荐阵容数据更新成功，共 {addedCount} 个阵容。");
+                    OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("RecommendUpdate.Msg.LineupDetailPartial", lineupCrawlingService.DetailFailureCount));
                 }
-                else
+
+                int existingCount = _recommendedLineUpService.GetCount();
+                if (!UpdateDataValidator.IsLineupUpdateAcceptable(crawledLineups, existingCount, out string reason))
                 {
-                    OutputForm.Instance.WriteLineOutputMessage("阵容数据更新失败。");
+                    OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("RecommendUpdate.Msg.LineupRejected", reason));
+                    LogTool.Log($"[AutoUpdateService] 阵容数据未通过质量闸门：{reason}（旧数据 {existingCount} 条）");
+                    return;
                 }
+
+                int addedCount = _recommendedLineUpService.UpdateDataFromCrawling(crawledLineups, targetSeason);
+
+                // 重新加载数据使其立即生效
+                if (string.Equals(
+                        _automaticSettingsService.CurrentConfig.SelectedSeason,
+                        targetSeason,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    _recommendedLineUpService.ReLoad();
+                }
+
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("RecommendUpdate.Msg.LineupSucceeded", addedCount));
             }
             catch (Exception ex)
             {
-                OutputForm.Instance.WriteLineOutputMessage($"阵容数据更新失败: {ex.Message}");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("RecommendUpdate.Msg.LineupFailed", ex.Message));
+                LogTool.Log($"[AutoUpdateService] 阵容数据更新失败：{ex.Message}");
             }
         }
     }

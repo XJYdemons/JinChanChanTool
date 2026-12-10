@@ -46,6 +46,10 @@ namespace JinChanChanTool
             ILocalizationService _iLocalizationService = new LocalizationService();
             _iLocalizationService.Load(_iManualSettingsService.CurrentConfig.Language);
 
+            // 把本地化服务注册为全局入口：静态类与内部 new 出来的服务没有注入通道，
+            // 需要通过 LocalizationProvider 取用户可见文案。必须在任何后台更新任务之前完成。
+            LocalizationProvider.Initialize(_iLocalizationService);
+
             // 检查是否是首次启动
             if (_iAutomaticSettingsService.CurrentConfig.IsFirstStart)
             {
@@ -76,9 +80,9 @@ namespace JinChanChanTool
 
             // 展示输出窗口
             OutputForm.Instance.InitializeLocalization(_iLocalizationService);
-            OutputForm.Instance.InitializeObject(_iAutomaticSettingsService);
+            OutputForm.Instance.InitializeObject(_iAutomaticSettingsService, _iManualSettingsService);
             OutputForm.Instance.TopMost = _iManualSettingsService.CurrentConfig.IsAllWindowsTopMost;
-            OutputForm.Instance.Show();
+            OutputForm.Instance.ShowOutputForm();
             if (!_iManualSettingsService.CurrentConfig.IsUseOutputForm)
             {
                 OutputForm.Instance.Visible = false;
@@ -255,22 +259,11 @@ namespace JinChanChanTool
             string configuredSeason,
             string mainSeason)
         {
-            string[] availableSeasons = seasonPaths
-                .Select(Path.GetFileName)
-                .Where(season => !string.IsNullOrWhiteSpace(season))
-                .Select(season => season!)
-                .ToArray();
-
-            if (availableSeasons.Length == 0)
-            {
-                throw new InvalidOperationException("没有找到任何可用的赛季数据目录。");
-            }
-
-            return availableSeasons.FirstOrDefault(season =>
-                       string.Equals(season, configuredSeason, StringComparison.OrdinalIgnoreCase))
-                   ?? availableSeasons.FirstOrDefault(season =>
-                       string.Equals(season, mainSeason, StringComparison.OrdinalIgnoreCase))
-                   ?? availableSeasons[0];
+            // 主赛季按赛季组匹配：S19 同时覆盖 S19_云顶 与 S19_金铲铲，优先落到金铲铲版本。
+            return SeasonIdentity.ResolveSeason(
+                seasonPaths.Select(Path.GetFileName),
+                configuredSeason,
+                mainSeason);
         }
     }
 }

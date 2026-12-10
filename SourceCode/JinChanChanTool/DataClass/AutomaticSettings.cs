@@ -135,7 +135,7 @@ namespace JinChanChanTool.DataClass
             LineUpFormLocation = new Point(-1, -1);
             StatusOverlayFormLocation = new Point(-1, -1);
             EquipmentLastUpdateTime = new DateTime(2026, 4, 15, 21, 54, 0);
-            MainSeason = "S18";
+            MainSeason = "S19";
             SelectedSeason = MainSeason;
             SelectedLineUpIndex = 0;
             IsFirstStart = true;

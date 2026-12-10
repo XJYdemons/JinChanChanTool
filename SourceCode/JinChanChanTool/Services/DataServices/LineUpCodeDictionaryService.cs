@@ -3,6 +3,7 @@ using JinChanChanTool.Forms;
 using JinChanChanTool.Services.DataServices.Interface;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using JinChanChanTool.Services.Localization;
 
 namespace JinChanChanTool.Services.DataServices
 {
@@ -49,13 +50,12 @@ namespace JinChanChanTool.Services.DataServices
                 if (validMap.Count == 0) return false;
 
                 ApplyDictionary(season, validMap);
-                OutputForm.Instance.WriteLineOutputMessage(
-                    $"阵容码字典已从本地加载：{season}，共 {_codeToName.Count} 个英雄。");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("LineUpCode.Msg.LoadedFromLocal", season, _codeToName.Count));
                 return true;
             }
             catch (Exception ex)
             {
-                OutputForm.Instance.WriteLineOutputMessage($"本地阵容码字典读取失败：{ex.Message}");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("LineUpCode.Msg.LoadFailed", ex.Message));
                 return false;
             }
         }
@@ -74,8 +74,7 @@ namespace JinChanChanTool.Services.DataServices
 
             SaveCache(season, validMap);
             ApplyDictionary(season, validMap);
-            OutputForm.Instance.WriteLineOutputMessage(
-                $"阵容码字典已更新并缓存：{season}，共 {_codeToName.Count} 个英雄。");
+            OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("LineUpCode.Msg.UpdatedAndCached", season, _codeToName.Count));
             return true;
         }
 
@@ -152,7 +151,7 @@ namespace JinChanChanTool.Services.DataServices
             }
             catch (Exception ex)
             {
-                OutputForm.Instance.WriteLineOutputMessage($"本地英雄数据读取失败：{season}，{ex.Message}");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("LineUpCode.Msg.HeroDataReadFailed", season, ex.Message));
                 return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             }
         }

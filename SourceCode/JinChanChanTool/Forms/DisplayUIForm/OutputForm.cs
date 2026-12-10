@@ -50,6 +50,7 @@ namespace JinChanChanTool.Forms
 
         }
         public IAutomaticSettingsService _iAutoConfigService = null!;//自动设置数据服务对象
+        private IManualSettingsService _iManualSettingsService = null!;//用户应用设置服务对象，用于同步窗口的显示/隐藏状态
         private ILocalizationService _iLocalizationService = null!;
         /// <summary>
         /// 初始化本地化服务
@@ -75,11 +76,79 @@ namespace JinChanChanTool.Forms
         /// 初始化配置服务
         /// </summary>
         /// <param name="iAutoConfigService">自动配置服务</param>
-        /// <param name="cardService">卡牌服务</param>
-        public void InitializeObject(IAutomaticSettingsService iAutoConfigService)
+        /// <param name="iManualSettingsService">用户应用设置服务，隐藏窗口时需要回写 IsUseOutputForm</param>
+        public void InitializeObject(IAutomaticSettingsService iAutoConfigService, IManualSettingsService iManualSettingsService)
         {
             _iAutoConfigService = iAutoConfigService;
+            _iManualSettingsService = iManualSettingsService;
         }
+
+        #region 显示与隐藏
+        /// <summary>
+        /// 显示输出窗口。
+        /// </summary>
+        /// <remarks>
+        /// 本窗口无边框且不在任务栏显示，一旦停在最小化状态，系统会把它收缩成贴在屏幕
+        /// 左下角的图标条（约 160x28），而 Show() 与 Visible 都不会重置 WindowState，
+        /// 窗口会永久不可见，因此这里显式把 WindowState 归一化。
+        /// 顺序不能颠倒：隐藏状态下设置 WindowState 不会真正还原窗口（见方法内注释）。
+        /// </remarks>
+        public void ShowOutputForm()
+        {
+            if (IsDisposed || Disposing)
+            {
+                return;
+            }
+
+            if (!Visible)
+            {
+                Show();
+            }
+
+            // 先显示再归一化：窗口处于隐藏状态时设置 WindowState 只会更新托管字段，
+            // 不会真正调用 ShowWindow(SW_RESTORE)，系统侧仍然停在最小化；
+            // 显示之后 WinForms 会重新同步系统的真实状态，此时设置才能还原到正常尺寸。
+            if (WindowState != FormWindowState.Normal)
+            {
+                WindowState = FormWindowState.Normal;
+            }
+        }
+
+        /// <summary>
+        /// 隐藏输出窗口，并同步设置中的“启用输出面板”状态。
+        /// </summary>
+        /// <remarks>
+        /// 本窗口无边框且不在任务栏显示，最小化后既没有任务栏按钮也没有标题栏可以还原，
+        /// 只能重启程序，因此“最小化”统一按“隐藏”处理。
+        /// 同步 IsUseOutputForm 是为了让快捷键下一次按下即可重新呼出窗口，而不需要按两次。
+        /// </remarks>
+        public void HideOutputForm()
+        {
+            if (IsDisposed || Disposing)
+            {
+                return;
+            }
+
+            try
+            {
+                if (_iManualSettingsService != null && _iManualSettingsService.CurrentConfig.IsUseOutputForm)
+                {
+                    _iManualSettingsService.CurrentConfig.IsUseOutputForm = false;
+                    // Save 会触发 MainForm 的配置保存回调，由它把本窗口设为不可见
+                    _iManualSettingsService.Save(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                // 同步配置失败不能导致窗口无法隐藏
+                Debug.WriteLine($"[OutputForm] 同步输出窗口隐藏状态失败：{ex.Message}");
+                LogTool.Log($"[OutputForm] 同步输出窗口隐藏状态失败：{ex.Message}");
+            }
+
+            // 配置未发生变化时不会触发保存回调，这里兜底隐藏一次
+            Hide();
+        }
+        #endregion
 
         /// <summary>
         /// 向错误信息文本框中写入错误信息
@@ -271,12 +340,28 @@ namespace JinChanChanTool.Forms
             // 调整大小时重新创建圆角区域
             RoundedCornerHelper.Apply(this);
         }
+
+        /// <summary>
+        /// 窗口可见性改变时重新应用圆角
+        /// </summary>
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+
+            // 隐藏再显示不一定触发 OnResize，这里按当前尺寸重建圆角区域，
+            // 避免窗口被上一次的裁剪区域限制成一条细线。
+            RoundedCornerHelper.Apply(this);
+        }
         #endregion
 
         #region 标题栏按钮事件
         private void button_最小化_Click(object? sender, EventArgs e)
         {
-            this.WindowState = FormWindowState.Minimized;
+            // 本窗口无边框且不在任务栏显示：一旦最小化，系统会把它收缩成贴在屏幕
+            // 左下角的 160x28 图标条，既没有任务栏按钮也没有标题栏可以还原，
+            // 而 Show()/Visible 都不会重置 WindowState，只能重启程序。
+            // 因此这里的“最小化”按“隐藏”处理，隐藏后可用快捷键或设置里的开关重新呼出。
+            HideOutputForm();
         }
         #endregion
 

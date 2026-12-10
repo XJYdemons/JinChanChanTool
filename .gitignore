@@ -60,5 +60,18 @@ SourceCode/JinChanChanTool/CLAUDE.md
 SourceCode/JinChanChanTool/.claude
 SourceCode/JinChanChanTool/.claude/settings.local.json
 CLAUDE.md
+AGENTS.md
 .claude/settings.local.json
 .claude/
+
+# ================ #
+# 运行时缓存与写入产物
+# ================ #
+
+# LocalResponseCache 的磁盘缓存（ETag 与响应正文），随机器变化，不入库
+SourceCode/JinChanChanTool/Resources/Cache/
+Resources/Cache/
+
+# SafeJsonFileWriter 的临时文件与上一版备份
+*.tmp
+*.bak

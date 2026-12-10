@@ -39,7 +39,6 @@ public partial class BranchEditorForm : Form
         Close();
     }
 
-    private void button_最小化_Click(object? sender, EventArgs e) => WindowState = FormWindowState.Minimized;
     private void button_关闭_Click(object? sender, EventArgs e) => Close();
 
     private void ApplyLocalization(string title)

@@ -1,6 +1,6 @@
 # JinChanChanTool
 
-![Version](https://img.shields.io/badge/version-7.6.1-blue.svg)
+![Version](https://img.shields.io/badge/version-7.8.0-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows-lightgrey.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 ![.NET](https://img.shields.io/badge/.NET-Framework-purple.svg)
@@ -68,6 +68,7 @@ JinChanChanTool是一款基于图像识别技术的游戏辅助工具，通过OC
 - 查看每个英雄的推荐装备
 - 数据来源于大数据网站
 - 自动计算阵容所需散件数量
+- 装备名称与图标按所选赛季版本自动适配：选择 S19 金铲铲版本时使用金铲铲译名与图标，选择 S19 云顶版本时使用云顶译名与图标
 
 ### 多场景适配
 
@@ -79,6 +80,7 @@ JinChanChanTool是一款基于图像识别技术的游戏辅助工具，通过OC
 ### 多赛季支持
 
 - 内置多个赛季英雄池，可随时切换
+- 当前主赛季为 S19，同时提供「S19 金铲铲」与「S19 云顶」两个版本，各自使用本版本的装备译名与装备图标
 - 支持自定义赛季英雄和装备数据
 - 适配不同地区语言版本
 

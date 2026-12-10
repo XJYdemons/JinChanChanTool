@@ -46,6 +46,13 @@ namespace JinChanChanTool.Tools
                 return;
             }
 
+            // 最小化时客户区为 0、窗口被系统收缩成图标条，此处的尺寸不代表用户可见区域，
+            // 按它重建区域只会把窗口裁成图标条的大小，因此直接跳过。
+            if (form.WindowState == FormWindowState.Minimized)
+            {
+                return;
+            }
+
             int width = form.Width;
             int height = form.Height;
             if (width <= 0 || height <= 0)

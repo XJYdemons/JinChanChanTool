@@ -1,9 +1,11 @@
 using JinChanChanTool.DataClass;
 using JinChanChanTool.Forms;
+using JinChanChanTool.Services.DataServices;
 using JinChanChanTool.Services.RecommendedEquipment.Interface;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using JinChanChanTool.Services.Localization;
 
 namespace JinChanChanTool.Services.RecommendedEquipment
 {
@@ -123,11 +125,11 @@ namespace JinChanChanTool.Services.RecommendedEquipment
 
         public void Load()
         {
-            OutputForm.Instance.WriteLineOutputMessage("HeroEquipmentDataService: 准备加载当前赛季装备推荐数据...");
+            OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("EquipmentData.Msg.LoadStart"));
             LoadFromJson();
             LoadEquipmentImages();
             BuildMap();
-            OutputForm.Instance.WriteLineOutputMessage("HeroEquipmentDataService: 数据加载完成。");
+            OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("EquipmentData.Msg.LoadCompleted"));
         }
 
         public void Save()
@@ -135,7 +137,7 @@ namespace JinChanChanTool.Services.RecommendedEquipment
             string? currentSeasonPath = GetCurrentSeasonPath();
             if (string.IsNullOrEmpty(currentSeasonPath))
             {
-                OutputForm.Instance.WriteLineOutputMessage("错误: HeroEquipmentDataService - 无法保存，因为找不到当前赛季路径。");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("EquipmentData.Msg.SaveNoSeasonPath"));
                 return;
             }
 
@@ -160,19 +162,20 @@ namespace JinChanChanTool.Services.RecommendedEquipment
                     Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
                 };
                 string json = JsonSerializer.Serialize(dataFile, options);
-                File.WriteAllText(filePath, json);
-                OutputForm.Instance.WriteLineOutputMessage($"成功将 {dataFile.Data.Count} 条装备数据保存到 {filePath}");
+                // 原子写入：避免写入过程中崩溃/断电留下半截 JSON
+                SafeJsonFileWriter.WriteAllText(filePath, json);
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("EquipmentData.Msg.Saved", dataFile.Data.Count, filePath));
             }
             catch (Exception ex)
             {
-                MessageBox.Show($"装备配置文件 \"EquipmentData.json\" 保存失败。\n路径：{filePath}\n错误信息: {ex.Message}",
-                               "文件保存失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(LocalizationProvider.Get("EquipmentData.Msg.SaveFailed", filePath, ex.Message),
+                               LocalizationProvider.Get("EquipmentData.MsgTitle.SaveFailed"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
         public void ReLoad()
         {
-            OutputForm.Instance.WriteLineOutputMessage("HeroEquipmentDataService: 正在执行 ReLoad...");
+            OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("EquipmentData.Msg.Reloading"));
             ReleaseEquipmentImages();
             HeroEquipments.Clear();
             EquipmentImageMap.Clear();
@@ -183,7 +186,7 @@ namespace JinChanChanTool.Services.RecommendedEquipment
         {
             if (crawledData == null)
             {
-                OutputForm.Instance.WriteLineOutputMessage("警告: UpdateDataFromCrawling 接收到的数据为 null，已中止更新。");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("EquipmentData.Msg.CrawlDataNull"));
                 return;
             }
 
@@ -195,12 +198,17 @@ namespace JinChanChanTool.Services.RecommendedEquipment
                 throw new InvalidOperationException($"找不到网络推荐数据的目标赛季目录：{targetSeason}");
             }
 
-            OutputForm.Instance.WriteLineOutputMessage($"HeroEquipmentDataService: 接收到 {crawledData.Count} 条从网络爬取的新数据。");
+            OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("EquipmentData.Msg.CrawlReceived", crawledData.Count));
+
+            // 网络数据源使用云顶装备命名，写入前先翻译成目标赛季目录使用的名称，
+            // 否则金铲铲目录会出现找不到装备图片、装备详情查不到的问题。
+            List<DataClass.RecommendedEquipment> localizedData = LocalizeEquipmentNames(crawledData, targetSeasonPath);
+
             DateTime updateTime = DateTime.Now;
             EquipmentDataFile dataFile = new EquipmentDataFile
             {
                 UpdateTime = updateTime,
-                Data = crawledData.ToDictionary(item => item.HeroName, item => item.Equipments)
+                Data = localizedData.ToDictionary(item => item.HeroName, item => item.Equipments)
             };
             JsonSerializerOptions options = new JsonSerializerOptions
             {
@@ -208,16 +216,38 @@ namespace JinChanChanTool.Services.RecommendedEquipment
                 Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
             };
             string filePath = Path.Combine(targetSeasonPath, "EquipmentData.json");
-            File.WriteAllText(filePath, JsonSerializer.Serialize(dataFile, options));
+            // 原子写入：避免写入过程中崩溃/断电留下半截 JSON
+            SafeJsonFileWriter.WriteAllText(filePath, JsonSerializer.Serialize(dataFile, options));
 
             if (string.Equals(GetCurrentSeasonPath(), targetSeasonPath, StringComparison.OrdinalIgnoreCase))
             {
-                HeroEquipments = new List<DataClass.RecommendedEquipment>(crawledData);
+                HeroEquipments = localizedData;
                 _lastUpdateTime = updateTime;
             }
 
-            OutputForm.Instance.WriteLineOutputMessage(
-                $"网络推荐装备数据已保存到赛季“{targetSeason}”：{filePath}");
+            OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("EquipmentData.Msg.SavedToSeason", targetSeason, filePath));
+        }
+
+        /// <summary>
+        /// 把网络数据源（云顶）的装备名解析成目标赛季目录使用的名称。
+        /// 解析链为“表A 数据源写法 → 软件标准名 → 表B 平台本地化”，见 <see cref="GameNameResolver"/>。
+        /// 返回新的对象列表，不修改调用方传入的爬取结果。
+        /// </summary>
+        /// <param name="crawledData">爬取到的原始推荐装备数据</param>
+        /// <param name="seasonDirectory">目标赛季目录</param>
+        private static List<DataClass.RecommendedEquipment> LocalizeEquipmentNames(
+            IEnumerable<DataClass.RecommendedEquipment> crawledData,
+            string seasonDirectory)
+        {
+            return crawledData
+                .Select(item => new DataClass.RecommendedEquipment
+                {
+                    HeroName = item.HeroName,
+                    Equipments = (item.Equipments ?? new List<string>())
+                        .Select(equipmentName => GameNameResolver.LocalizeEquipment(seasonDirectory, equipmentName))
+                        .ToList()
+                })
+                .ToList();
         }
 
         /// <summary>
@@ -258,10 +288,15 @@ namespace JinChanChanTool.Services.RecommendedEquipment
         private void LoadFromJson()
         {
             HeroEquipments.Clear();
+
+            // 更新时间必须按赛季目录独立：切换赛季时如果沿用上一个赛季的时间戳，
+            // 新赛季会被误判为“刚刚更新过”而跳过联网更新（甚至把旧时间戳写进新赛季文件）。
+            _lastUpdateTime = DateTime.MinValue;
+
             string? currentSeasonPath = GetCurrentSeasonPath();
             if (string.IsNullOrEmpty(currentSeasonPath))
             {
-                OutputForm.Instance.WriteLineOutputMessage("警告: HeroEquipmentDataService - 无法加载JSON，因为找不到目标赛季路径。");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("EquipmentData.Msg.LoadNoSeasonPath"));
                 return;
             }
 
@@ -271,7 +306,10 @@ namespace JinChanChanTool.Services.RecommendedEquipment
             {
                 if (!File.Exists(filePath))
                 {
-                    OutputForm.Instance.WriteLineOutputMessage($"提示: 文件 {filePath} 不存在，将创建一个新的空文件。");
+                    // 推荐装备数据不再随程序分发，首次启动（或首次选中某个可联网赛季）时文件必然不存在。
+                    // 这里先写一个空文件占位（UpdateTime 为最小值，等价于“从未更新”），
+                    // 随后的联网更新会立即把它填成真实数据。
+                    OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("EquipmentData.Msg.NotGeneratedYet", Path.GetFileName(currentSeasonPath)));
                     Save();
                     return;
                 }
@@ -279,7 +317,7 @@ namespace JinChanChanTool.Services.RecommendedEquipment
                 string json = File.ReadAllText(filePath);
                 if (string.IsNullOrWhiteSpace(json))
                 {
-                    OutputForm.Instance.WriteLineOutputMessage($"提示: 文件 {filePath} 内容为空。");
+                    OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("EquipmentData.Msg.FileEmpty", filePath));
                     return;
                 }
 
@@ -289,12 +327,12 @@ namespace JinChanChanTool.Services.RecommendedEquipment
                 {
                     LogTool.Log($"[HeroEquipmentDataService] LoadFromJson 装备推荐数据反序列化结果为 null：{filePath}");
                     Debug.WriteLine($"[HeroEquipmentDataService] LoadFromJson 装备推荐数据反序列化结果为 null：{filePath}");
-                    OutputForm.Instance.WriteLineOutputMessage($"提示: 文件 {filePath} 未包含有效的装备推荐数据。");
+                    OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("EquipmentData.Msg.FileNoValidData", filePath));
                     return;
                 }
                 if (dataFile.Data == null || dataFile.Data.Count == 0)
                 {
-                    OutputForm.Instance.WriteLineOutputMessage($"提示: 文件 {filePath} 未包含有效的 Data 字段。");
+                    OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("EquipmentData.Msg.FileNoDataField", filePath));
                     return;
                 }
 
@@ -302,14 +340,77 @@ namespace JinChanChanTool.Services.RecommendedEquipment
                     .Select(kvp => new DataClass.RecommendedEquipment { HeroName = kvp.Key, Equipments = kvp.Value })
                     .ToList();
                 _lastUpdateTime = dataFile.UpdateTime;
-                OutputForm.Instance.WriteLineOutputMessage($"成功从 {filePath} 加载了 {HeroEquipments.Count} 位英雄的装备数据（更新时间: {_lastUpdateTime}）。");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("EquipmentData.Msg.Loaded", filePath, HeroEquipments.Count, _lastUpdateTime));
+
+                // 历史数据里可能残留旧版原样写入的云端装备名（例如 "K/DA纹章"），
+                // 加载时统一规范化为本地名称并回写，避免按名找不到装备图片与装备详情。
+                if (NormalizeLoadedEquipmentNames(currentSeasonPath))
+                {
+                    PersistEquipmentData(currentSeasonPath, dataFile.UpdateTime);
+                    OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("EquipmentData.Msg.NamesNormalized"));
+                }
             }
             catch (Exception ex)
             {
-                MessageBox.Show($"装备配置文件 \"EquipmentData.json\" 格式错误或无法读取。\n路径：{filePath}\n错误信息: {ex.Message}\n将创建一个新的空文件。",
-                               "文件加载错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(LocalizationProvider.Get("EquipmentData.Msg.LoadFailed", filePath, ex.Message),
+                               LocalizationProvider.Get("EquipmentData.MsgTitle.LoadFailed"), MessageBoxButtons.OK, MessageBoxIcon.Error);
                 HeroEquipments.Clear();
                 Save();
+            }
+        }
+
+        /// <summary>
+        /// 把已加载的装备名规范化为当前赛季目录使用的名称；返回是否发生了替换。
+        /// </summary>
+        /// <param name="seasonPath">当前赛季目录</param>
+        private bool NormalizeLoadedEquipmentNames(string seasonPath)
+        {
+            bool isChanged = false;
+            foreach (DataClass.RecommendedEquipment heroEquipment in HeroEquipments)
+            {
+                if (heroEquipment.Equipments == null)
+                {
+                    continue;
+                }
+
+                if (GameNameResolver.TryNormalizeAllEquipment(seasonPath, heroEquipment.Equipments))
+                {
+                    isChanged = true;
+                }
+            }
+
+            return isChanged;
+        }
+
+        /// <summary>
+        /// 把内存中的装备数据回写为数据文件，并保留原有更新时间。
+        /// 不能复用 Save()：它会刷新 _lastUpdateTime，导致接下来一整个更新周期内都不再联网刷新。
+        /// </summary>
+        /// <param name="seasonPath">目标赛季目录</param>
+        /// <param name="updateTime">原文件中的更新时间</param>
+        private void PersistEquipmentData(string seasonPath, DateTime updateTime)
+        {
+            try
+            {
+                EquipmentDataFile dataFile = new EquipmentDataFile
+                {
+                    UpdateTime = updateTime,
+                    Data = HeroEquipments.ToDictionary(item => item.HeroName, item => item.Equipments)
+                };
+                JsonSerializerOptions options = new JsonSerializerOptions
+                {
+                    WriteIndented = true,
+                    Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+                };
+                SafeJsonFileWriter.WriteAllText(
+                    Path.Combine(seasonPath, "EquipmentData.json"),
+                    JsonSerializer.Serialize(dataFile, options));
+            }
+            catch (Exception ex)
+            {
+                // 回写失败不影响本次加载：内存里已经是规范化后的名称，只是磁盘上暂时仍是旧名
+                Debug.WriteLine($"[HeroEquipmentDataService] 规范化后的装备数据回写失败：{ex.Message}");
+                LogTool.Log($"[HeroEquipmentDataService] 规范化后的装备数据回写失败：{ex.Message}");
             }
         }
 
@@ -326,7 +427,7 @@ namespace JinChanChanTool.Services.RecommendedEquipment
             string imagesFolderPath = Path.Combine(currentSeasonPath, "EquipmentImages");
             if (!Directory.Exists(imagesFolderPath))
             {
-                OutputForm.Instance.WriteLineOutputMessage($"警告: 装备图片文件夹不存在: {imagesFolderPath}");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("EquipmentData.Msg.ImageFolderMissing", imagesFolderPath));
                 return;
             }
 
@@ -338,12 +439,12 @@ namespace JinChanChanTool.Services.RecommendedEquipment
                 {
                     try
                     {
-                        string imagePath = Path.Combine(imagesFolderPath, $"{equipmentName}.png");
+                        string imagePath = ResolveEquipmentImagePath(imagesFolderPath, currentSeasonPath, equipmentName);
                         imageListForHero.Add(LoadImageCopy(imagePath));
                     }
                     catch
                     {
-                        errors.AppendLine($"图片缺失或损坏: {equipmentName}.png");
+                        errors.AppendLine(LocalizationProvider.Get("EquipmentData.Msg.ImageMissing", equipmentName));
                         imageListForHero.Add(new Bitmap(64, 64));
                     }
                 }
@@ -352,11 +453,42 @@ namespace JinChanChanTool.Services.RecommendedEquipment
 
             if (errors.Length > 0)
             {
-                string header = $"加载装备图片时发生错误。\n图片路径: {imagesFolderPath}\n\n";
-                MessageBox.Show($"{header}{errors.ToString()}", "图片加载错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                string header = LocalizationProvider.Get("EquipmentData.Msg.ImageLoadHeader", imagesFolderPath);
+                MessageBox.Show($"{header}{errors.ToString()}", LocalizationProvider.Get("EquipmentData.MsgTitle.ImageLoadFailed"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
 
-            OutputForm.Instance.WriteLineOutputMessage($"成功为 {EquipmentImageMap.Count} 位英雄构建了装备图片映射。");
+            OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("EquipmentData.Msg.ImageMapBuilt", EquipmentImageMap.Count));
+        }
+
+        /// <summary>
+        /// 解析装备图片路径：优先按装备名直接命中；未命中时再走一次名称解析（表A → 表B），
+        /// 兼容数据文件里残留的数据源写法（如 K/DA纹章）或云顶命名。
+        /// </summary>
+        /// <param name="imagesFolderPath">赛季目录下的装备图片文件夹</param>
+        /// <param name="seasonDirectory">赛季目录，用于读取平台名称对照表</param>
+        /// <param name="equipmentName">数据文件中的装备名</param>
+        private static string ResolveEquipmentImagePath(
+            string imagesFolderPath,
+            string seasonDirectory,
+            string equipmentName)
+        {
+            string imagePath = Path.Combine(imagesFolderPath, $"{equipmentName}.png");
+            if (File.Exists(imagePath))
+            {
+                return imagePath;
+            }
+
+            string localizedName = GameNameResolver.LocalizeEquipment(seasonDirectory, equipmentName);
+            if (!string.Equals(localizedName, equipmentName, StringComparison.Ordinal))
+            {
+                string localizedImagePath = Path.Combine(imagesFolderPath, $"{localizedName}.png");
+                if (File.Exists(localizedImagePath))
+                {
+                    return localizedImagePath;
+                }
+            }
+
+            return imagePath;
         }
 
         /// <summary>

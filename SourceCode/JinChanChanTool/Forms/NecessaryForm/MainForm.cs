@@ -565,7 +565,7 @@ namespace JinChanChanTool
                 if (_iManualSettingsService.CurrentConfig.IsUseOutputForm)
                 {
                     OutputForm.Instance.TopMost = _iManualSettingsService.CurrentConfig.IsAllWindowsTopMost;
-                    OutputForm.Instance.Show();
+                    OutputForm.Instance.ShowOutputForm();
                 }
                 else
                 {
@@ -954,7 +954,7 @@ namespace JinChanChanTool
         {
             if (_isProgramUpdateRunning)
             {
-                OutputForm.Instance.WriteLineOutputMessage("更新流程正在进行中，已忽略重复请求。");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("ProgramUpdate.Msg.Busy"));
                 return;
             }
 
@@ -1101,7 +1101,7 @@ namespace JinChanChanTool
 
                 if (confirm != DialogResult.OK)
                 {
-                    OutputForm.Instance.WriteLineOutputMessage("已取消安装，更新包已下载，可稍后重新发起。");
+                    OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("ProgramUpdate.Msg.InstallCancelled"));
                     return;
                 }
 
@@ -1116,7 +1116,7 @@ namespace JinChanChanTool
                     return;
                 }
 
-                OutputForm.Instance.WriteLineOutputMessage("即将退出并完成更新，程序会在更新后自动重启。");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("ProgramUpdate.Msg.ExitingToUpdate"));
 
                 // 先落盘再退出，避免未保存的设置丢失
                 _iManualSettingsService.Save(false);
@@ -1555,7 +1555,7 @@ namespace JinChanChanTool
             {
                 Debug.WriteLine($"严重错误：阵容数据服务对象所读取的阵容中，未包含赛季名为\"{_iAutomaticSettingsService.CurrentConfig.SelectedSeason}\"的赛季！");
                 LogTool.Log($"严重错误：阵容数据服务对象所读取的阵容中，未包含赛季名为\"{_iAutomaticSettingsService.CurrentConfig.SelectedSeason}\"的赛季！");
-                OutputForm.Instance.WriteLineOutputMessage($"严重错误：阵容数据服务对象所读取的阵容中，未包含赛季名为\"{_iAutomaticSettingsService.CurrentConfig.SelectedSeason}\"的赛季！");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("ProgramUpdate.Msg.SeasonNotFoundInLineUp", _iAutomaticSettingsService.CurrentConfig.SelectedSeason));
                 MessageBox.Show(_iLocalizationService.Get("MainForm.Msg.赛季未找到", _iAutomaticSettingsService.CurrentConfig.SelectedSeason), _iLocalizationService.Get("MainForm.MsgTitle.严重错误"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             _iLineUpService.ReLoad(_iheroDataService);
@@ -2597,117 +2597,6 @@ namespace JinChanChanTool
             }
             textBox_阵容码.Text = lineupCode;
             roundedButton3_Click(sender, e);
-        }
-        #endregion
-
-        #region 更新装备数据       
-        private async Task UpdateEquipmentsAsync()
-        {
-            if (!string.Equals(
-                    _iAutomaticSettingsService.CurrentConfig.SelectedSeason,
-                    _iAutomaticSettingsService.CurrentConfig.MainSeason,
-                    StringComparison.OrdinalIgnoreCase))
-            {
-                OutputForm.Instance.WriteLineOutputMessage(
-                    "当前选择的是非主赛季，仅使用本地推荐装备，不执行网络更新。");
-                return;
-            }
-
-            DynamicGameDataService _iDynamicGameDataService = new DynamicGameDataService();
-            CrawlingService _iCrawlingService = new CrawlingService(_iDynamicGameDataService);
-
-            TimeSpan timeDifference = DateTime.Now - _iAutomaticSettingsService.CurrentConfig.EquipmentLastUpdateTime;
-            // 如果上次更新距离现在的时间小于配置的间隔时间，则跳过更新
-            if (timeDifference.TotalHours <= _iManualSettingsService.CurrentConfig.UpdateEquipmentInterval)
-            {
-                //MessageBox.Show($"装备数据在 {_iAutoConfigService.CurrentConfig.LastUpdateTime:yyyy年MM月dd日HH:mm:ss} 刚刚更新过，已是最新，无需重复更新。",
-                //                "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return; // 直接中断，不执行任何网络请求
-            }
-
-            // 询问用户是否进行更新
-            var r = MessageBox.Show(
-                _iLocalizationService.Get("MainForm.Msg.装备更新询问", _iAutomaticSettingsService.CurrentConfig.EquipmentLastUpdateTime.ToString("yyyy-MM-dd-HH:mm:ss"), (int)((DateTime.Now - _iAutomaticSettingsService.CurrentConfig.EquipmentLastUpdateTime).TotalHours)),
-                _iLocalizationService.Get("MainForm.MsgTitle.装备更新询问"),
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Question
-            );
-
-            if (r != DialogResult.Yes)
-            {
-                return;
-            }
-
-            // 创建进度条窗口，用于向用户反馈进度 
-            var progressForm = new ProgressForm(_iLocalizationService);
-            progressForm.TopMost = _iManualSettingsService.CurrentConfig.IsAllWindowsTopMost;
-            IProgress<Tuple<int, string>> progress = new Progress<Tuple<int, string>>(update =>
-            {
-                progressForm.UpdateProgress(update.Item1, update.Item2);
-            });
-
-            try
-            {
-
-                progressForm.Show(this); // 显示进度窗口
-
-                // 因为是全局单例，内部有 _isInitialized 标记，若已初始化则会瞬间跳过
-                progress.Report(Tuple.Create(0, "正在初始化，获取最新游戏数据..."));
-                await _iDynamicGameDataService.InitializeAsync();
-                progress.Report(Tuple.Create(5, "基础数据获取成功！"));
-
-                // 开始后台网络爬取（使用注入的爬虫服务，内部接入 HttpProvider 全局连接池）
-                List<RecommendedEquipment> crawledData = await _iCrawlingService.GetEquipmentsAsync(progress);
-
-                bool updateSuccess = false;
-                if (crawledData != null && crawledData.Any())
-                {
-                    // 将爬取到的新数据，传递给我们注入的“数据中心”服务进行更新和保存 
-                    _iHeroEquipmentDataService.UpdateDataFromCrawling(
-                        crawledData,
-                        _iAutomaticSettingsService.CurrentConfig.MainSeason);
-                    updateSuccess = true;
-                }
-                else
-                {
-                    MessageBox.Show(_iLocalizationService.Get("MainForm.Msg.装备更新失败"), _iLocalizationService.Get("MainForm.MsgTitle.装备更新失败"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                }
-
-                // 提示重启 
-                if (updateSuccess)
-                {
-                    // 重新加载数据中心的内存
-                    _iHeroEquipmentDataService.ReLoad();
-
-                    _iAutomaticSettingsService.CurrentConfig.EquipmentLastUpdateTime = DateTime.Now;
-
-                    _iAutomaticSettingsService.Save();
-                    // 提示用户重启以确保所有状态都刷新
-                    DialogResult result = MessageBox.Show(this,
-                        _iLocalizationService.Get("MainForm.Msg.装备更新成功"),
-                        _iLocalizationService.Get("MainForm.MsgTitle.装备更新成功"),
-                        MessageBoxButtons.OK,
-                        MessageBoxIcon.Information);
-
-                    if (result == DialogResult.OK)
-                    {
-                        // 重启应用程序
-                        Application.Restart();
-                        // 确保当前进程退出
-                        Environment.Exit(0);
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                // 捕获任何在流程中未被处理的异常 (现在也能捕获到 InitializeAsync 的网络错误)
-                MessageBox.Show(_iLocalizationService.Get("MainForm.Msg.装备更新错误", ex.Message), _iLocalizationService.Get("MainForm.MsgTitle.严重错误"), MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
-            finally
-            {
-                // 无论成功还是失败，都确保关闭进度窗口并恢复按钮 
-                progressForm.Close();
-            }
         }
         #endregion
 

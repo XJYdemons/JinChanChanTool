@@ -22,7 +22,8 @@
     "ExcludedNamePattern": "SourceCode",
     "UserStateDirectories": [
       "Logs",
-      "Downloads"
+      "Downloads",
+      "Resources/Cache"
     ],
     "UserStateFiles": [
       "Resources/ManualSettings.json",

@@ -1,6 +1,7 @@
 using JinChanChanTool.DataClass;
 using JinChanChanTool.Forms;
 
+using JinChanChanTool.Services.DataServices;
 using JinChanChanTool.Services.RecommendedEquipment.Interface;
 using JinChanChanTool.Services.Network;
 using System;
@@ -8,21 +9,28 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
-using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.IO;
 using System.Text.RegularExpressions;
+using JinChanChanTool.Services.Localization;
 
 namespace JinChanChanTool.Services.LineupCrawling
 {
     /// <summary>
     /// 核心阵容爬取服务。
     /// 包含爬取流、Tier评分算法、标签清洗以及站位坐标转换。
+    /// 网络请求统一走 <see cref="ResilientHttpClient"/>，全部直连官方域名。
     /// </summary>
     public class LineupCrawlingService
     {
+        /// <summary>详情抓取的并发数。实测直连 5 并发足够快，10 并发反而增加失败率。</summary>
+        private const int DetailFetchConcurrency = 5;
+
+        /// <summary>详情抓取失败次数，供上层判断本次数据完整度。</summary>
+        private int _detailFailureCount;
+
         private readonly RecommendedEquipment.DynamicGameDataService _gameDataService;
 
         /// <summary>
@@ -32,26 +40,23 @@ namespace JinChanChanTool.Services.LineupCrawling
 
         private readonly HashSet<string> _localHeroNames;
         private readonly HashSet<string> _localEquipmentNames;
-        private readonly string _targetSeason;
+        private readonly string _seasonDirectory;
 
-        // API 路由常量
-        //private const string MetadataUrl = "https://api-hc.metatft.com/tft-comps-api/comps_data?queue=1100";
-        //private const string StatsUrl = "https://api-hc.metatft.com/tft-comps-api/comps_stats?queue=1100&patch=current&days=1&rank=CHALLENGER,DIAMOND,GRANDMASTER,MASTER&permit_filter_adjustment=true";
-        //private const string DetailUrlBase = "https://api-hc.metatft.com/tft-comps-api/comp_details?comp={0}&cluster_id={1}";
-        // API 路由常量
-        // Cloudflare Worker 加速地址
-        private const string ProxyHost = "https://api.xiaoyumetatft.xyz";
-
-        private const string MetadataUrl = ProxyHost + "/tft-comps-api/comps_data?queue=1100";
-        private const string StatsUrl = ProxyHost + "/tft-comps-api/comps_stats?queue=1100&patch=current&days=1&rank=CHALLENGER,DIAMOND,GRANDMASTER,MASTER&permit_filter_adjustment=true";
-        private const string DetailUrlBase = ProxyHost + "/tft-comps-api/comp_details?comp={0}&cluster_id={1}";
+        /// <summary>
+        /// 本次爬取中详情（标签与站位）抓取失败的阵容数量。
+        /// </summary>
+        public int DetailFailureCount => _detailFailureCount;
 
         public LineupCrawlingService(RecommendedEquipment.DynamicGameDataService gameDataService, string targetSeason)
         {
             _gameDataService = gameDataService;
-            _targetSeason = targetSeason;
-            _localHeroNames = LoadLocalNames("HeroData.json", "HeroName", _targetSeason);
-            _localEquipmentNames = LoadLocalNames("Equipment.json", "Name", _targetSeason);
+            _seasonDirectory = Path.Combine(
+                AppDomain.CurrentDomain.BaseDirectory,
+                "Resources",
+                "HeroDatas",
+                targetSeason ?? string.Empty);
+            _localHeroNames = LoadLocalNames("HeroData.json", "HeroName", _seasonDirectory);
+            _localEquipmentNames = LoadLocalNames("Equipment.json", "Name", _seasonDirectory);
         }
 
 
@@ -62,6 +67,7 @@ namespace JinChanChanTool.Services.LineupCrawling
         public async Task<List<RecommendedLineUp>> GetRecommendedLineUpsAsync(IProgress<Tuple<int, string>>? progress)
         {
             _clusterHeroKeysMap.Clear();
+            _detailFailureCount = 0;
 
             try
             {
@@ -86,6 +92,7 @@ namespace JinChanChanTool.Services.LineupCrawling
             catch (Exception ex)
             {
                 Debug.WriteLine($"阵容爬取流程发生严重错误: {ex.Message}");
+                LogTool.Log($"[LineupCrawlingService] 阵容爬取流程发生严重错误：{ex.Message}");
                 return new List<RecommendedLineUp>();
             }
         }
@@ -93,10 +100,20 @@ namespace JinChanChanTool.Services.LineupCrawling
         #region 元数据处理
         private async Task<List<RecommendedLineUp>?> FetchMetadataAsync()
         {
-            using var response = await HttpProvider.Client.GetAsync(MetadataUrl, HttpCompletionOption.ResponseContentRead);
-            if (!response.IsSuccessStatusCode) return null;
+            NetworkTextResult result = await ResilientHttpClient.GetSmallTextAsync(
+                MetaTftEndpoints.GetCompsDataUrl(),
+                NetworkRequestPolicy.MediumStatistics,
+                GameDataCacheKeys.CompsData,
+                CancellationToken.None).ConfigureAwait(false);
 
-            var json = await response.Content.ReadAsStringAsync();
+            if (!result.IsSuccess)
+            {
+                LogTool.Log(
+                    $"[LineupCrawlingService] 阵容基础数据获取失败：{result.FailureKind}：{result.FailureMessage}");
+                return null;
+            }
+
+            string json = result.Content!;
             var data = JsonSerializer.Deserialize<CompsDataResponse>(json);
             var results = new List<RecommendedLineUp>();
 
@@ -132,7 +149,10 @@ namespace JinChanChanTool.Services.LineupCrawling
                     {
                         for (int i = 0; i < Math.Min(3, build.BuildName.Count); i++)
                         {
-                            string equipmentName = _gameDataService.ItemTranslations.GetValueOrDefault(build.BuildName[i], build.BuildName[i]);
+                            string sourceEquipmentName = _gameDataService.ItemTranslations.GetValueOrDefault(build.BuildName[i], build.BuildName[i]);
+                            // 数据源使用云顶装备命名，先解析成目标赛季目录使用的名称（表A → 表B 串联），
+                            // 再与本地装备表比对，否则金铲铲目录里的平台改名装备会被误判为未知装备
+                            string equipmentName = GameNameResolver.LocalizeEquipment(_seasonDirectory, sourceEquipmentName);
                             equips[i] = _localEquipmentNames.Contains(equipmentName) ? equipmentName : string.Empty;
                         }
                     }
@@ -170,9 +190,9 @@ namespace JinChanChanTool.Services.LineupCrawling
             return rawName.Replace("·", "").Replace("  ", " ").Trim();
         }
 
-        private static HashSet<string> LoadLocalNames(string fileName, string propertyName, string season)
+        private static HashSet<string> LoadLocalNames(string fileName, string propertyName, string seasonDirectory)
         {
-            string filePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Resources", "HeroDatas", season, fileName);
+            string filePath = Path.Combine(seasonDirectory, fileName);
             if (!File.Exists(filePath)) return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             using JsonDocument document = JsonDocument.Parse(File.ReadAllText(filePath));
@@ -190,11 +210,23 @@ namespace JinChanChanTool.Services.LineupCrawling
         #region 统计计算逻辑
         private async Task<List<RecommendedLineUp>> FetchAndCalculateStatsAsync(List<RecommendedLineUp> metadata)
         {
-            using var response = await HttpProvider.Client.GetAsync(StatsUrl, HttpCompletionOption.ResponseContentRead);
-            if (!response.IsSuccessStatusCode) return metadata;
+            NetworkTextResult result = await ResilientHttpClient.GetSmallTextAsync(
+                MetaTftEndpoints.GetCompsStatsUrl(),
+                NetworkRequestPolicy.SmallStatistics,
+                GameDataCacheKeys.CompsStats,
+                CancellationToken.None).ConfigureAwait(false);
 
-            var json = await response.Content.ReadAsStringAsync();
-            var stats = JsonSerializer.Deserialize<CompsStatsResponse>(json);
+            if (!result.IsSuccess)
+            {
+                // 统计拿不到时退回只有基础数据的阵容列表；
+                // 上层的数据质量闸门会发现“没有任何阵容算出评级”并拒绝写盘，避免用残缺数据覆盖旧数据。
+                LogTool.Log(
+                    $"[LineupCrawlingService] 阵容统计获取失败，本次不计算评级：{result.FailureKind}：{result.FailureMessage}");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("LineupCrawl.Msg.StatsFailed", result.GetUserFacingMessage()));
+                return metadata;
+            }
+
+            var stats = JsonSerializer.Deserialize<CompsStatsResponse>(result.Content!);
             if (stats?.Results == null || stats.Results.Count == 0) return metadata;
 
             // 分母: 总对局数
@@ -252,28 +284,30 @@ namespace JinChanChanTool.Services.LineupCrawling
         #region 详情、标签与站位转换
         private async Task<List<RecommendedLineUp>> FetchLineupDetailsAsync(List<RecommendedLineUp> lineups, IProgress<Tuple<int, string>>? progress)
         {
-            const int MAX_CONCURRENT = 10; // 并发数 10
-            var semaphore = new SemaphoreSlim(MAX_CONCURRENT);
+            var semaphore = new SemaphoreSlim(DetailFetchConcurrency);
             var tasks = new List<Task>();
             var results = new ConcurrentBag<RecommendedLineUp>();
             int count = 0;
+            int failureCount = 0;
 
             foreach (var lineup in lineups)
             {
                 await semaphore.WaitAsync();
                 tasks.Add(Task.Run(async () =>
                 {
+                    // 元数据阶段把集群编号临时存在 Description 里，这里取出来用于拼接详情地址
+                    string clusterId = lineup.Description;
                     try
                     {
-                        string clusterId = lineup.Description; // 获取原始ID
-                        string url = string.Format(DetailUrlBase, clusterId, clusterId.Substring(0, 3));
+                        NetworkTextResult result = await ResilientHttpClient.GetSmallTextAsync(
+                            MetaTftEndpoints.GetCompDetailsUrl(clusterId),
+                            NetworkRequestPolicy.SmallStatistics,
+                            cacheKey: null,
+                            CancellationToken.None).ConfigureAwait(false);
 
-                        using var response = await HttpProvider.Client.GetAsync(url, HttpCompletionOption.ResponseContentRead);
-                        if (response.IsSuccessStatusCode)
+                        if (result.IsSuccess)
                         {
-                            var json = await response.Content.ReadAsStringAsync();
-                            var detail = JsonSerializer.Deserialize<CompDetailsResponse>(json);
-
+                            var detail = JsonSerializer.Deserialize<CompDetailsResponse>(result.Content!);
                             if (detail?.Results != null)
                             {
                                 // 解析标签
@@ -282,20 +316,43 @@ namespace JinChanChanTool.Services.LineupCrawling
                                 ProcessPositioning(lineup.LineUpName, detail.Results.Positioning, lineup.LineUpUnits, clusterId);
                             }
                         }
-                        lineup.Description = ""; // 清空 ID
-                        results.Add(lineup);
+                        else
+                        {
+                            // 详情拿不到时只丢标签与站位，阵容本身仍然保留：
+                            // 原来失败会把整个阵容从结果里丢弃，随后整表覆盖写盘，等于“一次抖动删掉几个阵容”。
+                            Interlocked.Increment(ref failureCount);
+                            Debug.WriteLine($"[阵容详情] {lineup.LineUpName} 获取失败：{result.GetUserFacingMessage()}");
+                        }
                     }
-                    catch (Exception ex) { Debug.WriteLine($"详情抓取失败: {ex.Message}"); }
+                    catch (Exception ex)
+                    {
+                        Interlocked.Increment(ref failureCount);
+                        Debug.WriteLine($"[阵容详情] {lineup.LineUpName} 解析失败：{ex.Message}");
+                    }
                     finally
                     {
-                        Interlocked.Increment(ref count);
-                        progress?.Report(Tuple.Create(50 + (int)((double)count / lineups.Count * 50), $"正在处理详情: {lineup.LineUpName}"));
+                        // 无论成功与否都必须清空临时存放的集群编号，否则会被当作 Description 写进数据文件
+                        lineup.Description = string.Empty;
+                        results.Add(lineup);
+
+                        int currentCount = Interlocked.Increment(ref count);
+                        progress?.Report(Tuple.Create(50 + (int)((double)currentCount / lineups.Count * 50), $"正在处理详情: {lineup.LineUpName}"));
                         semaphore.Release();
                     }
                 }));
             }
 
             await Task.WhenAll(tasks);
+            semaphore.Dispose();
+
+            _detailFailureCount = failureCount;
+            if (failureCount > 0)
+            {
+                string message = $"阵容详情抓取失败 {failureCount}/{lineups.Count} 个（这些阵容保留基础数据，缺少标签与站位）。";
+                Debug.WriteLine($"[阵容详情] {message}");
+                LogTool.Log($"[LineupCrawlingService] {message}");
+            }
+
             return results.OrderBy(l => l.Tier).ThenByDescending(l => l.WinRate).ToList();
         }
 
@@ -389,8 +446,6 @@ namespace JinChanChanTool.Services.LineupCrawling
 
                     // 保存站位到 LineUpUnit
                     units[i].Position = (row, col);
-
-                    string heroName = units[i].HeroName;
                 }
             }
         }

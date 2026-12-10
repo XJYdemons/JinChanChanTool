@@ -116,7 +116,8 @@ namespace JinChanChanTool.Services.DataServices
                     };
 
                     string json = JsonConvert.SerializeObject(dataFile, settings);
-                    File.WriteAllText(filePath, json);
+                    // 原子写入：避免写入过程中崩溃/断电留下半截 JSON
+                    SafeJsonFileWriter.WriteAllText(filePath, json);
                     NotifyDataChanged();
                     return true;
                 }
@@ -271,7 +272,8 @@ namespace JinChanChanTool.Services.DataServices
                 Converters = { new Newtonsoft.Json.Converters.StringEnumConverter() }
             };
             string filePath = Path.Combine(targetSeasonPath, DataFileName);
-            File.WriteAllText(filePath, JsonConvert.SerializeObject(dataFile, settings));
+            // 原子写入：避免写入过程中崩溃/断电留下半截 JSON
+            SafeJsonFileWriter.WriteAllText(filePath, JsonConvert.SerializeObject(dataFile, settings));
 
             string currentSeasonPath = _pathIndex >= 0 && _pathIndex < _paths.Length
                 ? _paths[_pathIndex]
@@ -396,6 +398,10 @@ namespace JinChanChanTool.Services.DataServices
         {
             _recommendedLineUps.Clear();
 
+            // 与装备推荐数据一致：更新时间按赛季目录独立，避免切换赛季后沿用上一个赛季的时间戳，
+            // 导致新赛季被判定为“刚刚更新过”而跳过联网更新。
+            _lastUpdateTime = DateTime.MinValue;
+
             if (_paths.Length > 0 && _pathIndex >= 0 && _pathIndex < _paths.Length)
             {
                 string filePath = Path.Combine(_paths[_pathIndex], DataFileName);
@@ -427,6 +433,14 @@ namespace JinChanChanTool.Services.DataServices
                     {
                         _recommendedLineUps = dataFile.LineUps;
                         _lastUpdateTime = dataFile.UpdateTime;
+
+                        // 历史数据里可能残留旧版原样写入的云端装备名（例如 "K/DA纹章"），
+                        // 加载时统一规范化为本地名称并回写，保证推荐阵容的装备图标能按名命中。
+                        string seasonPath = _paths[_pathIndex];
+                        if (NormalizeLineUpEquipmentNames(seasonPath))
+                        {
+                            PersistLineUps(seasonPath, dataFile.UpdateTime);
+                        }
                     }
                    
                 }
@@ -439,6 +453,69 @@ namespace JinChanChanTool.Services.DataServices
                     _recommendedLineUps = new List<RecommendedLineUp>();
                     _lastUpdateTime = DateTime.MinValue;
                 }
+            }
+        }
+
+        /// <summary>
+        /// 把推荐阵容里的装备名规范化为当前赛季目录使用的名称；返回是否发生了替换。
+        /// </summary>
+        /// <param name="seasonPath">当前赛季目录</param>
+        private bool NormalizeLineUpEquipmentNames(string seasonPath)
+        {
+            bool isChanged = false;
+            foreach (RecommendedLineUp lineUp in _recommendedLineUps)
+            {
+                if (lineUp?.LineUpUnits == null)
+                {
+                    continue;
+                }
+
+                foreach (LineUpUnit unit in lineUp.LineUpUnits)
+                {
+                    if (unit?.EquipmentNames == null)
+                    {
+                        continue;
+                    }
+
+                    if (GameNameResolver.TryNormalizeAllEquipment(seasonPath, unit.EquipmentNames))
+                    {
+                        isChanged = true;
+                    }
+                }
+            }
+
+            return isChanged;
+        }
+
+        /// <summary>
+        /// 把内存中的推荐阵容回写为数据文件，并保留原有更新时间。
+        /// 不能复用 Save()：它会刷新 _lastUpdateTime，导致接下来一整个更新周期内都不再联网刷新。
+        /// </summary>
+        /// <param name="seasonPath">目标赛季目录</param>
+        /// <param name="updateTime">原文件中的更新时间</param>
+        private void PersistLineUps(string seasonPath, DateTime updateTime)
+        {
+            try
+            {
+                var dataFile = new RecommendedLineUpDataFile
+                {
+                    UpdateTime = updateTime,
+                    LineUps = _recommendedLineUps
+                };
+                var settings = new JsonSerializerSettings
+                {
+                    Formatting = Formatting.Indented,
+                    Converters = { new Newtonsoft.Json.Converters.StringEnumConverter() }
+                };
+
+                SafeJsonFileWriter.WriteAllText(
+                    Path.Combine(seasonPath, DataFileName),
+                    JsonConvert.SerializeObject(dataFile, settings));
+            }
+            catch (Exception ex)
+            {
+                // 回写失败不影响本次加载：内存里已经是规范化后的名称
+                LogTool.Log($"[RecommendedLineUpService] 规范化后的推荐阵容回写失败：{ex.Message}");
             }
         }
 

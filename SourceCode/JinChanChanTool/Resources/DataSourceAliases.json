@@ -1,0 +1,8 @@
+{
+  "Description": "表A｜大数据网站（MetaTFT）名称 → 本软件标准名。只收录数据源写法与本地 Equipment.json / HeroData.json 不一致的固定差异，与平台无关，条目极少（S19 仅 KDA纹章 一条）。条目天然幂等：某赛季数据里不存在的名字不会命中，因此全赛季共用这一份即可。云顶 → 金铲铲 的平台命名差异请写到各赛季目录的 PlatformAliases.json，不要写在这里。",
+  "EquipmentNames": {
+    "K/DA纹章": "KDA纹章"
+  },
+  "HeroNames": {
+  }
+}

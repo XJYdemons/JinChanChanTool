@@ -1,32 +1,25 @@
 using JinChanChanTool.DataClass;
 using JinChanChanTool.Forms;
+using JinChanChanTool.Services.DataServices;
 using JinChanChanTool.Services.Network;
 using JinChanChanTool.Services.RecommendedEquipment.Interface;
 using System.Diagnostics;
 using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using JinChanChanTool.Services.Localization;
 
 namespace JinChanChanTool.Services.RecommendedEquipment
 {
     /// <summary>
-    /// 实现了 IDynamicGameDataService 接口。
-    /// 改为使用全局 HttpProvider 管理的 HttpClient。
+    /// 动态游戏数据服务：负责抓取并解析赛季编号、英雄列表与全量翻译表。
+    /// 网络请求统一走 <see cref="ResilientHttpClient"/>：单次超时、分类重试、分段下载与本地缓存，
+    /// 并且全部直连官方域名（第三方代理实测成功率仅 37%~50%，已移除）。
     /// </summary>
     public class DynamicGameDataService
     {
-        //private const string TranslationsUrl = "https://data.metatft.com/lookups/TFTSet17_latest_zh_cn.json";
-        //private const string UnitListUrl = "https://api-hc.metatft.com/tft-comps-api/unit_items_processed";
-        //private const string GeneralTranslationsUrl = "https://data.metatft.com/locales/zh_cn.json";
-        // Cloudflare Worker 加速地址
-        private const string ProxyHost = "https://api.xiaoyumetatft.xyz";
-
-        // TranslationsUrl now dynamically built from UnitList API tft_set response
-        private const string UnitListUrl = ProxyHost + "/tft-comps-api/unit_items_processed";
-        private const string SeasonSourceUrl = ProxyHost + "/tft-comps-api/comps_data?queue=1100";
-        private const string GeneralTranslationsUrl = ProxyHost + "/locales/zh_cn.json";
-
-        // 删除了本地 static readonly HttpClient _httpClient 实例
+        /// <summary>整次初始化的总时间预算（秒），超出即中止，避免后台无限期挂起。</summary>
+        private const int InitializationBudgetSeconds = 120;
 
         private bool _isInitialized = false;
 
@@ -58,76 +51,166 @@ namespace JinChanChanTool.Services.RecommendedEquipment
 
         /// <summary>
         /// 异步初始化服务，从网络加载所有必需的数据。
+        /// 三个互不依赖的接口并发抓取；赛季翻译表依赖前一步解析出的赛季编号，随后单独抓取。
         /// </summary>
         public async Task InitializeAsync()
         {
             if (_isInitialized) return;
 
+            using CancellationTokenSource budgetSource =
+                new CancellationTokenSource(TimeSpan.FromSeconds(InitializationBudgetSeconds));
+
             try
             {
-                OutputForm.Instance.WriteLineOutputMessage("DynamicGameDataService: 开始初始化...");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("GameData.Msg.InitializeStart"));
 
-                // Phase 1: fetch the season source, unit list and general translations in parallel.
-                var unitListTask = HttpProvider.Client.GetAsync(UnitListUrl, HttpCompletionOption.ResponseContentRead);
-                var seasonSourceTask = HttpProvider.Client.GetAsync(SeasonSourceUrl, HttpCompletionOption.ResponseContentRead);
-                var generalTask = HttpProvider.Client.GetAsync(GeneralTranslationsUrl, HttpCompletionOption.ResponseContentRead);
+                Task<NetworkTextResult> unitItemsTask = ResilientHttpClient.GetSmallTextAsync(
+                    MetaTftEndpoints.GetUnitItemsProcessedUrl(),
+                    NetworkRequestPolicy.SmallStatistics,
+                    GameDataCacheKeys.UnitItemsProcessed,
+                    budgetSource.Token);
 
-                await Task.WhenAll(unitListTask, seasonSourceTask, generalTask);
+                Task<NetworkTextResult> seasonSourceTask = ResilientHttpClient.GetSmallTextAsync(
+                    MetaTftEndpoints.GetCompsDataUrl(),
+                    NetworkRequestPolicy.MediumStatistics,
+                    GameDataCacheKeys.CompsData,
+                    budgetSource.Token);
 
-                using var unitRes = await unitListTask;
-                using var seasonSourceRes = await seasonSourceTask;
-                using var generalRes = await generalTask;
+                Task<NetworkTextResult> generalTranslationsTask = ResilientHttpClient.GetLargeTextAsync(
+                    MetaTftEndpoints.GetGeneralTranslationsUrl(),
+                    NetworkRequestPolicy.LargeStaticData,
+                    GameDataCacheKeys.GeneralTranslations,
+                    budgetSource.Token);
 
-                unitRes.EnsureSuccessStatusCode();
-                seasonSourceRes.EnsureSuccessStatusCode();
-                generalRes.EnsureSuccessStatusCode();
+                await Task.WhenAll(unitItemsTask, seasonSourceTask, generalTranslationsTask).ConfigureAwait(false);
 
-                string unitListJson = await unitRes.Content.ReadAsStringAsync();
-                string seasonSourceJson = await seasonSourceRes.Content.ReadAsStringAsync();
-                string generalJson = await generalRes.Content.ReadAsStringAsync();
-
-                // comps_data is the authoritative source for the season used by lineup recommendations.
-                using var seasonDoc = JsonDocument.Parse(seasonSourceJson);
-                // GetString 可能返回 null，null 时与下方赛季编号校验保持一致：记录日志后抛出，由外层 catch 统一处理
-                string? tftSet = seasonDoc.RootElement.GetProperty("tft_set").GetString();
-                if (tftSet == null)
+                NetworkTextResult unitItemsResult = await unitItemsTask.ConfigureAwait(false);
+                if (!unitItemsResult.IsSuccess)
                 {
-                    LogTool.Log("[DynamicGameDataService] InitializeAsync 赛季数据源中的 tft_set 字段为 null。");
-                    Debug.WriteLine("[DynamicGameDataService] InitializeAsync 赛季数据源中的 tft_set 字段为 null。");
-                    throw new InvalidOperationException("赛季数据源缺少有效的 tft_set 字段。");
+                    throw new InvalidOperationException(
+                        $"英雄列表获取失败：{unitItemsResult.GetUserFacingMessage()}（{unitItemsResult.FailureMessage}）");
                 }
-                string seasonNum = new string(tftSet.Where(char.IsDigit).ToArray());
-                if (string.IsNullOrWhiteSpace(seasonNum))
+
+                // comps_data 只用于确定赛季编号与英雄列表，英雄列表优先取自翻译表，
+                // 因此它取不到时不应让整次初始化失败。
+                NetworkTextResult seasonSourceResult = await seasonSourceTask.ConfigureAwait(false);
+                string? seasonSourceJson = seasonSourceResult.Content;
+                if (!seasonSourceResult.IsSuccess)
                 {
-                    throw new InvalidOperationException($"赛季标识“{tftSet}”不包含有效的赛季编号。");
+                    OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("GameData.Msg.CompsDataSkipped", seasonSourceResult.GetUserFacingMessage()));
+                    LogTool.Log(
+                        $"[DynamicGameDataService] 阵容基础数据获取失败，已跳过：{seasonSourceResult.FailureKind}：{seasonSourceResult.FailureMessage}");
                 }
-                string translationsUrl = $"{ProxyHost}/lookups/TFTSet{seasonNum}_latest_zh_cn.json";
+                else if (seasonSourceResult.IsFromCache)
+                {
+                    OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("GameData.Msg.CompsDataFromCache"));
+                }
 
+                NetworkTextResult generalTranslationsResult = await generalTranslationsTask.ConfigureAwait(false);
+                if (!generalTranslationsResult.IsSuccess)
+                {
+                    throw new InvalidOperationException(
+                        $"通用标签翻译获取失败：{generalTranslationsResult.GetUserFacingMessage()}（{generalTranslationsResult.FailureMessage}）");
+                }
 
-                // Phase 2: fetch translations with the dynamic URL
-                using var transRes = await HttpProvider.Client.GetAsync(translationsUrl, HttpCompletionOption.ResponseContentRead);
-                transRes.EnsureSuccessStatusCode();
+                string seasonNumber = ResolveSeasonNumber(seasonSourceJson, unitItemsResult.Content!);
+                string lookupsUrl = MetaTftEndpoints.GetSeasonLookupsUrl(seasonNumber);
+                string lookupsCacheKey = GameDataCacheKeys.GetSeasonLookups(seasonNumber);
 
-                string translationJson = await transRes.Content.ReadAsStringAsync();
+                NetworkTextResult translationsResult = await ResilientHttpClient.GetLargeTextAsync(
+                    lookupsUrl,
+                    NetworkRequestPolicy.LargeStaticData,
+                    lookupsCacheKey,
+                    budgetSource.Token).ConfigureAwait(false);
 
-                // Process all data
-                ProcessTranslationData(translationJson);
-                ProcessCurrentSeasonHeroKeys(seasonSourceJson, unitListJson);
-                ProcessGeneralTranslationData(generalJson);
+                if (!translationsResult.IsSuccess)
+                {
+                    throw new InvalidOperationException(
+                        $"赛季翻译表获取失败：{translationsResult.GetUserFacingMessage()}（{translationsResult.FailureMessage}）");
+                }
+
+                if (translationsResult.IsFromCache)
+                {
+                    OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("GameData.Msg.LookupsFromCache", seasonNumber));
+                }
+
+                ProcessTranslationData(translationsResult.Content!);
+                ProcessCurrentSeasonHeroKeys(seasonSourceJson ?? "{}", unitItemsResult.Content!);
+                ProcessGeneralTranslationData(generalTranslationsResult.Content!);
 
                 _isInitialized = true;
-                OutputForm.Instance.WriteLineOutputMessage("DynamicGameDataService: 初始化成功！");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("GameData.Msg.InitializeSucceeded"));
+            }
+            catch (OperationCanceledException)
+            {
+                string message = $"初始化超出 {InitializationBudgetSeconds} 秒预算，已中止。";
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("GameData.Msg.InitializeFailed", message));
+                LogTool.Log($"[DynamicGameDataService] {message}");
+                throw new InvalidOperationException(message);
             }
             catch (Exception ex)
             {
-                OutputForm.Instance.WriteLineOutputMessage($"DynamicGameDataService: 初始化失败! 错误: {ex.Message}");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("GameData.Msg.InitializeFailed", ex.Message));
+                LogTool.Log($"[DynamicGameDataService] 初始化失败：{ex.Message}");
                 throw;
             }
         }
 
         /// <summary>
+        /// 解析当前赛季编号：优先用阵容数据里的 tft_set，取不到时退回英雄列表里的 tft_set。
+        /// </summary>
+        private static string ResolveSeasonNumber(string? seasonSourceJson, string unitListJson)
+        {
+            string? fromSeasonSource = ReadSeasonNumber(seasonSourceJson);
+            if (!string.IsNullOrWhiteSpace(fromSeasonSource))
+            {
+                return fromSeasonSource;
+            }
+
+            string? fromUnitList = ReadSeasonNumber(unitListJson);
+            if (!string.IsNullOrWhiteSpace(fromUnitList))
+            {
+                Debug.WriteLine($"[DynamicGameDataService] 阵容数据缺少赛季编号，改用英雄列表的赛季编号：{fromUnitList}");
+                return fromUnitList;
+            }
+
+            LogTool.Log("[DynamicGameDataService] 阵容数据与英雄列表都没有有效的 tft_set 字段。");
+            Debug.WriteLine("[DynamicGameDataService] 阵容数据与英雄列表都没有有效的 tft_set 字段。");
+            throw new InvalidOperationException("无法确定当前赛季编号：阵容数据与英雄列表都没有有效的 tft_set 字段。");
+        }
+
+        /// <summary>
+        /// 从一段 JSON 中读取 tft_set 并取出其中的数字部分；缺失或格式异常时返回 null。
+        /// </summary>
+        private static string? ReadSeasonNumber(string? json)
+        {
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return null;
+            }
+
+            try
+            {
+                using JsonDocument document = JsonDocument.Parse(json);
+                if (!document.RootElement.TryGetProperty("tft_set", out JsonElement tftSetElement) ||
+                    tftSetElement.ValueKind != JsonValueKind.String)
+                {
+                    return null;
+                }
+
+                string digits = new string((tftSetElement.GetString() ?? string.Empty).Where(char.IsDigit).ToArray());
+                return digits.Length > 0 ? digits : null;
+            }
+            catch (JsonException ex)
+            {
+                Debug.WriteLine($"[DynamicGameDataService] 读取 tft_set 失败：{ex.Message}");
+                return null;
+            }
+        }
+
+        /// <summary>
         /// 获取指定赛季的阵容码字典数据。
-        /// 保持与推荐数据相同的代理地址和 HttpProvider 请求链路。
+        /// 与推荐数据共用同一份赛季翻译表与同一套缓存，避免重复下载大文件。
         /// </summary>
         public async Task<IReadOnlyDictionary<string, string>> GetLineUpCodeToNameAsync(string season)
         {
@@ -137,12 +220,19 @@ namespace JinChanChanTool.Services.RecommendedEquipment
                 throw new ArgumentException($"赛季标识“{season}”格式无效。", nameof(season));
             }
 
-            string translationsUrl = $"{ProxyHost}/lookups/TFTSet{seasonNumber}_latest_zh_cn.json";
-            using var response = await HttpProvider.Client.GetAsync(translationsUrl, HttpCompletionOption.ResponseContentRead);
-            response.EnsureSuccessStatusCode();
+            NetworkTextResult result = await ResilientHttpClient.GetLargeTextAsync(
+                MetaTftEndpoints.GetSeasonLookupsUrl(seasonNumber),
+                NetworkRequestPolicy.LargeStaticData,
+                GameDataCacheKeys.GetSeasonLookups(seasonNumber),
+                CancellationToken.None).ConfigureAwait(false);
 
-            string json = await response.Content.ReadAsStringAsync();
-            return ExtractLineUpCodeToName(json);
+            if (!result.IsSuccess)
+            {
+                throw new InvalidOperationException(
+                    $"阵容码字典获取失败：{result.GetUserFacingMessage()}（{result.FailureMessage}）");
+            }
+
+            return ExtractLineUpCodeToName(result.Content!);
         }
 
         /// <summary>
@@ -160,7 +250,7 @@ namespace JinChanChanTool.Services.RecommendedEquipment
 
             CommonTranslations = data.Common;
 
-            OutputForm.Instance.WriteLineOutputMessage($"已加载 {CommonTranslations.Count} 条通用标签翻译。");
+            OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("GameData.Msg.CommonTranslationsLoaded", CommonTranslations.Count));
         }
 
         private void ProcessUnitListData(string json)
@@ -179,7 +269,7 @@ namespace JinChanChanTool.Services.RecommendedEquipment
                 .Where(key => key.StartsWith(seasonPrefix, StringComparison.OrdinalIgnoreCase))
                 .ToList();
 
-            OutputForm.Instance.WriteLineOutputMessage($"已确定当前赛季: {seasonPrefix}，找到 {CurrentSeasonHeroKeys.Count} 位英雄。");
+            OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("GameData.Msg.SeasonDetermined", seasonPrefix, CurrentSeasonHeroKeys.Count));
         }
 
         private void ProcessCurrentSeasonHeroKeys(string seasonJson, string unitListJson)
@@ -187,7 +277,7 @@ namespace JinChanChanTool.Services.RecommendedEquipment
             if (_seasonHeroKeysFromTranslations.Count > 0)
             {
                 CurrentSeasonHeroKeys = _seasonHeroKeysFromTranslations;
-                OutputForm.Instance.WriteLineOutputMessage($"已从赛季翻译数据确定当前赛季英雄，找到 {CurrentSeasonHeroKeys.Count} 位英雄。");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("GameData.Msg.SeasonFromTranslations", CurrentSeasonHeroKeys.Count));
                 return;
             }
 
@@ -214,7 +304,7 @@ namespace JinChanChanTool.Services.RecommendedEquipment
             if (keys.Count > 0)
             {
                 CurrentSeasonHeroKeys = keys.ToList();
-                OutputForm.Instance.WriteLineOutputMessage($"已从阵容数据确定当前赛季英雄，找到 {CurrentSeasonHeroKeys.Count} 位英雄。");
+                OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("GameData.Msg.SeasonFromCompsData", CurrentSeasonHeroKeys.Count));
                 return;
             }
 
@@ -271,7 +361,7 @@ namespace JinChanChanTool.Services.RecommendedEquipment
                 .GroupBy(trait => trait.ApiName)
                 .ToDictionary(g => g.Key, g => g.First().Name);
 
-            OutputForm.Instance.WriteLineOutputMessage($"已成功加载全量翻译数据（含 {TraitTranslations.Count} 条羁绊）。");
+            OutputForm.Instance.WriteLineOutputMessage(LocalizationProvider.Get("GameData.Msg.TranslationDataLoaded", TraitTranslations.Count));
         }
 
         private static IReadOnlyDictionary<string, string> ExtractLineUpCodeToName(string json)
@@ -306,13 +396,14 @@ namespace JinChanChanTool.Services.RecommendedEquipment
             // 字典取值为 null 时视为未命中，记录日志后回退到别名或原始名称，避免把 null 当作翻译结果返回
             if (HeroTranslations.TryGetValue(apiName, out string? translatedName) && translatedName != null)
             {
-                return translatedName;
+                // 表A：数据源英雄名写法 → 本软件标准名（当前 S19 无特例，机制常备）
+                return DataSourceNameNormalizer.NormalizeHero(translatedName);
             }
 
             string normalizedKey = NormalizeHeroApiKey(apiName);
             if (_heroTranslationAliases.TryGetValue(normalizedKey, out string? aliasName) && aliasName != null)
             {
-                return aliasName;
+                return DataSourceNameNormalizer.NormalizeHero(aliasName);
             }
 
             // 未命中翻译属正常情况（新英雄上线早于翻译表更新），回退为原始名称。
